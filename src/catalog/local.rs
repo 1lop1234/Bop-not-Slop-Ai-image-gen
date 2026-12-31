@@ -1,0 +1,255 @@
+use super::{Kind, Model, merge};
+use anyhow::{Context, Result, bail, ensure};
+use safetensors::tensor::Metadata;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+use walkdir::WalkDir;
+
+fn family_hint(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    [
+        ("illustrious", "Illustrious"),
+        ("pony", "Pony"),
+        ("stable-diffusion-xl", "SDXL 1.0"),
+        ("sdxl", "SDXL 1.0"),
+        ("stable-diffusion-v1", "SD 1.5"),
+        ("sd_v1", "SD 1.5"),
+        ("sd1.5", "SD 1.5"),
+        ("sd15", "SD 1.5"),
+        ("stable-diffusion-v2", "SD 2.1"),
+        ("sd_v2", "SD 2.1"),
+        ("flux.1-dev", "Flux.1 D"),
+        ("flux1-dev", "Flux.1 D"),
+        ("flux.1-schnell", "Flux.1 S"),
+        ("flux1-schnell", "Flux.1 S"),
+        ("z-image-turbo", "ZImageTurbo"),
+        ("qwen-image", "Qwen"),
+    ]
+    .into_iter()
+    .find_map(|(key, family)| name.contains(key).then_some(family))
+}
+
+/// Bound header allocation independently of the weight file size. Safetensors'
+/// Metadata deserializer validates contiguous offsets, dtype widths and shapes.
+pub(super) fn inspect(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>)> {
+    file.rewind()?;
+    let mut len = [0; 8];
+    file.read_exact(&mut len)?;
+    let len = u64::from_le_bytes(len);
+    ensure!(
+        len > 1 && len <= 64 * 1024 * 1024 && 8 + len < bytes,
+        "Invalid safetensors header length."
+    );
+    let mut buf = vec![0; len as usize];
+    file.read_exact(&mut buf)?;
+    ensure!(buf.first() == Some(&b'{'), "Invalid safetensors header.");
+    let metadata: Metadata = serde_json::from_slice(&buf).context("Invalid tensor metadata.")?;
+    ensure!(
+        metadata.data_len() as u64 == bytes - len - 8,
+        "File length does not match tensor metadata."
+    );
+    let get = |key: &str| metadata.metadata().as_ref()?.get(key).map(String::as_str);
+    let mut family = [
+        "ss_base_model_version",
+        "modelspec.architecture",
+        "ss_sd_model_name",
+    ]
+    .into_iter()
+    .filter_map(get)
+    .find_map(family_hint);
+    let mut lora =
+        get("ss_network_module").is_some_and(|s| s.contains("lora") || s.contains("lycoris"));
+    let mut checkpoint = false;
+    for (key, info) in metadata.tensors() {
+        lora |= key.starts_with("lora_")
+            || key.contains(".lora_")
+            || key.contains(".lora.")
+            || key.contains(".hada_")
+            || key.contains(".lokr_");
+        checkpoint |= key.starts_with("model.diffusion_model.")
+            || key.starts_with("diffusion_model.")
+            || key.starts_with("double_blocks.")
+            || key.starts_with("transformer_blocks.")
+            || key.starts_with("unet.")
+            || key.starts_with("down_blocks.");
+        if family.is_none() {
+            family = if key.starts_with("lora_te2_text_model")
+                || key.starts_with("conditioner.embedders.1.")
+            {
+                Some("SDXL 1.0")
+            } else if key.ends_with("attn2.to_k.weight")
+                || key.ends_with("attn2_to_k.lora_down.weight")
+            {
+                match info.shape.last() {
+                    Some(768) => Some("SD 1.5"),
+                    Some(1024) => Some("SD 2.1"),
+                    Some(2048) => Some("SDXL 1.0"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+    let kind = if lora {
+        Kind::Lora
+    } else if checkpoint {
+        Kind::Checkpoint
+    } else {
+        Kind::Other
+    };
+    Ok((kind, family))
+}
+
+/// GGUF weights are accepted as local user files only. Check the fixed header
+/// here and let the selected engine perform version-specific validation.
+fn gguf(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>)> {
+    let mut h = [0; 24];
+    file.read_exact(&mut h)?;
+    let version = u32::from_le_bytes(h[4..8].try_into()?);
+    let count = u64::from_le_bytes(h[8..16].try_into()?);
+    ensure!(
+        &h[..4] == b"GGUF" && (2..=3).contains(&version) && count > 0 && count <= (bytes - 24) / 24,
+        "Invalid GGUF header."
+    );
+    Ok((Kind::Checkpoint, None))
+}
+
+pub(super) fn modified_ms(file: &File) -> Option<u64> {
+    file.metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
+
+fn local(path: &Path) -> Result<Model> {
+    ensure!(
+        path.to_str().is_some(),
+        "The library needs a Unicode file path."
+    );
+    let mut file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("Unsupported filename.")?;
+    let (kind, family) = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "safetensors" => inspect(&mut file, bytes)?,
+        "gguf" => gguf(&mut file, bytes)?,
+        _ => bail!("Choose a .safetensors or .gguf model."),
+    };
+    Ok(Model {
+        path: Some(path.to_owned()),
+        modified_ms: modified_ms(&file),
+        source: "Local".to_owned(),
+        bytes,
+        kind,
+        name: name.to_owned(),
+        family: family
+            .or_else(|| family_hint(name))
+            .unwrap_or("Unknown")
+            .into(),
+        ..Model::default()
+    })
+}
+
+fn sample(path: &Path, len: u64) -> Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut buf = [0; 4096];
+    let count = len.min(4096) as usize;
+    let mut hasher = Sha256::new();
+    for pos in [0, (len - count as u64) / 2, len - count as u64] {
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..count])?;
+        hasher.update(&buf[..count]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn deduplicate(mut models: Vec<Model>) -> Result<Vec<Model>> {
+    let mut sizes: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (index, model) in models.iter().enumerate() {
+        sizes.entry(model.bytes).or_default().push(index);
+    }
+    // Most adapters of the same rank have similar sizes. Avoid re-reading
+    // multi-GB weights unless three small windows all match another file.
+    for (size, indices) in sizes.into_iter().filter(|(_, v)| v.len() > 1) {
+        let mut buckets: HashMap<_, Vec<usize>> = HashMap::new();
+        for i in indices {
+            let key = sample(models[i].path.as_ref().unwrap(), size)?;
+            buckets.entry(key).or_default().push(i);
+        }
+        for group in buckets.into_values().filter(|g| g.len() > 1) {
+            for i in group {
+                let mut file = File::open(models[i].path.as_ref().unwrap())?;
+                let mut hash = Sha256::new();
+                ensure!(
+                    std::io::copy(&mut file, &mut hash)? == size,
+                    "File changed while indexing."
+                );
+                models[i].sha256 = format!("{:x}", hash.finalize());
+            }
+        }
+    }
+    let mut unique = Vec::new();
+    merge(&mut unique, models);
+    Ok(unique)
+}
+
+/// Index in place. Never follow nested symlinks, execute a pickle, unpack a
+/// downloaded archive or rename an input file. A bad file cannot block siblings.
+pub fn scan(path: &Path) -> Result<Vec<Model>> {
+    let root = path.canonicalize().context("Cannot open model location.")?;
+    if root.is_file() {
+        return Ok(vec![local(&root)?]);
+    }
+    ensure!(root.is_dir(), "Choose a model file or directory.");
+    let mut entries = Vec::new();
+    let mut error = None;
+    for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
+        let e = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                error.get_or_insert(e.into());
+                continue;
+            }
+        };
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let path = e.path();
+        if !path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("gguf")
+        }) {
+            continue;
+        }
+        match local(path) {
+            Ok(model) => entries.push(model),
+            Err(e) => {
+                error.get_or_insert(e.context(format!("Cannot index {}", path.display())));
+            }
+        }
+    }
+    if entries.is_empty()
+        && let Some(err) = error
+    {
+        return Err(err);
+    }
+    deduplicate(entries)
+}

@@ -1,0 +1,447 @@
+//! Supervise local inference and training without opening a shell.
+use crate::{
+    catalog::{self, Model},
+    generation::{self, Generation},
+    training::{self, Training},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub fn stamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest.parent().context("No output directory")?;
+    let mut f = tempfile::NamedTempFile::new_in(parent)?;
+    f.write_all(bytes)?;
+    f.as_file().sync_all()?;
+    f.persist(dest)?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Task {
+    Generate(Box<Generation>, Option<u64>),
+    Train(Training),
+    Download(Box<Model>),
+    Renderer(String),
+    Trainer(bool),
+    TrainingBase,
+    Weight(String),
+}
+
+impl Task {
+    pub fn title(&self) -> String {
+        match self {
+            Self::Generate(g, _) => format!(
+                "{}  /  {}",
+                if g.init.is_some() {
+                    "Refine"
+                } else {
+                    "Generate"
+                },
+                g.prompt.chars().take(40).collect::<String>()
+            ),
+            Self::Train(t) => format!("Train  /  {}", t.trigger),
+            Self::Download(m) => format!("Install  /  {}", m.name),
+            Self::Weight(name) => format!("Get  /  {name}"),
+            Self::Renderer(name) => format!("Set up  /  {name}"),
+            Self::TrainingBase => "Download SD 1.5 training base".into(),
+            Self::Trainer(cuda) => format!("Set up  /  Plakat{}", if *cuda { " CUDA" } else { "" }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Status {
+    Waiting,
+    Running,
+    Interrupted,
+    Failed,
+    Cancelled,
+    Done,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: u64,
+    pub task: Task,
+    pub status: Status,
+    pub note: String,
+    pub millis: u64,
+    pub output: Option<PathBuf>,
+}
+impl Job {
+    pub fn new(task: Task, jobs: &[Job]) -> Self {
+        Self {
+            id: stamp().max(jobs.last().map_or(1, |j| j.id.saturating_add(1))),
+            task,
+            status: Status::Waiting,
+            note: String::new(),
+            millis: 0,
+            output: None,
+        }
+    }
+}
+
+pub fn recover(jobs: &mut [Job]) {
+    for j in jobs {
+        if matches!(j.status, Status::Running | Status::Waiting) {
+            j.status = Status::Interrupted;
+            j.note = "The app closed before completion. Retry when ready.".into();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Workers {
+    pub renderer: PathBuf,
+    pub trainer: PathBuf,
+}
+
+pub struct Completion {
+    pub output: PathBuf,
+    pub models: Vec<Model>,
+}
+pub enum Event {
+    Progress(u64, u64),
+    Finished(Result<Completion>, u64),
+}
+
+pub struct Active {
+    pub id: u64,
+    pub rx: mpsc::Receiver<Event>,
+    pub cancel: Arc<AtomicBool>,
+    pub progress: (u64, u64),
+    pub start: Instant,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Active {
+    pub fn start(
+        job: &Job,
+        root: PathBuf,
+        workers: Workers,
+        token: Option<String>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let id = job.id;
+        let task = job.task.clone();
+        let start = Instant::now();
+        thread::spawn(move || {
+            let mut last = None;
+            let report = |done, total| {
+                if done == total
+                    || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(75))
+                {
+                    let _ = tx.send(Event::Progress(done, total));
+                    last = Some(Instant::now());
+                    wake();
+                }
+            };
+            let result = execute(task, &root, id, workers, token.as_deref(), &flag, report);
+            let _ = tx.send(Event::Finished(result, start.elapsed().as_millis() as u64));
+            wake();
+        });
+        Self {
+            id,
+            rx,
+            cancel,
+            progress: (0, 0),
+            start,
+        }
+    }
+}
+
+fn execute(
+    task: Task,
+    root: &Path,
+    id: u64,
+    workers: Workers,
+    token: Option<&str>,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(u64, u64),
+) -> Result<Completion> {
+    let runs = root.join("runs");
+    let engines = root.join("engines");
+    let models = root.join("models");
+    for p in [&runs, &engines, &models] {
+        fs::create_dir_all(p)?;
+    }
+    let mut added = vec![];
+    let output = match task {
+        Task::Download(m) => {
+            let installed = catalog::install(&m, &models, token, cancel, report)?;
+            let path = installed
+                .path
+                .clone()
+                .context("No file after installation")?;
+            added.push(installed);
+            path
+        }
+        Task::Weight(name) => {
+            let starter = generation::starter_weights()
+                .into_iter()
+                .find(|w| w.name == name)
+                .context("Unknown weight preset")?;
+            let path = generation::install_weight(&starter, &models, cancel, report)?;
+            if name.starts_with("SDXS") {
+                added = catalog::scan(&path)?;
+                for m in &mut added {
+                    m.name = starter.name.clone();
+                    m.family = "SDXS".into();
+                    m.kind = catalog::Kind::Checkpoint;
+                    m.license = starter.license.clone();
+                    m.url = starter.source.clone();
+                }
+            }
+            path
+        }
+        Task::Renderer(name) => {
+            let engine = generation::engines()
+                .into_iter()
+                .find(|e| e.name == name)
+                .context("Unknown engine")?;
+            generation::install_engine(&engine, &engines, cancel, report)?
+        }
+        Task::TrainingBase => {
+            training::cache::install(&root.join("training-base"), cancel, report)?
+        }
+        Task::Trainer(cuda) => {
+            if cuda {
+                training::install_cuda_engine(&engines, cancel, report)?
+            } else {
+                training::install_engine(&engines, cancel, report)?
+            }
+        }
+        Task::Generate(g, _) => {
+            let path = runs.join(format!("{id}.png"));
+            let mut prepared = g.prepare(&workers.renderer, &path)?;
+            run(
+                &mut prepared.command,
+                cancel,
+                generation::progress,
+                &mut report,
+            )?;
+            prepared.finish()?;
+            path
+        }
+        Task::Train(t) => {
+            let dir = runs.join(id.to_string());
+            fs::create_dir_all(&dir)?;
+            let mut prepared = training::prepare_cancelable(&t, &workers.trainer, &dir, cancel)?;
+            let cache = root.join("training-base");
+            if t.base == "sd15" && training::cache::ready(&cache) {
+                prepared.command.env("PLAKAT_CACHE_DIR", &cache);
+            }
+            run(
+                &mut prepared.command,
+                cancel,
+                training::progress,
+                &mut report,
+            )?;
+            training::verify(&prepared.output)?;
+            added = catalog::scan(&prepared.output)?;
+            for m in &mut added {
+                m.name = format!("{} / {}", t.trigger, id);
+                m.triggers = vec![t.trigger.clone()];
+                m.family = match t.base.as_str() {
+                    "sdxl" => "SDXL 1.0",
+                    "sd15" => "SD 1.5",
+                    "sd21" => "SD 2.1",
+                    _ => &t.base,
+                }
+                .into();
+                m.kind = catalog::Kind::Lora;
+            }
+            prepared.output.clone()
+        }
+    };
+    Ok(Completion {
+        output,
+        models: added,
+    })
+}
+
+// The GUI owns a single compute slot. Bound both log memory and the frequency of UI changes.
+fn reader(mut input: impl Read + Send + 'static, tx: mpsc::SyncSender<String>) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut line = Vec::with_capacity(256);
+        while let Ok(n) = input.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &c in &buf[..n] {
+                if c == b'\r' || c == b'\n' || line.len() >= 4096 {
+                    if !line.is_empty() {
+                        if tx
+                            .send(String::from_utf8_lossy(&line).into_owned())
+                            .is_err()
+                        {
+                            return;
+                        }
+                        line.clear();
+                    }
+                } else {
+                    line.push(c);
+                }
+            }
+        }
+        if !line.is_empty() {
+            let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+        }
+    });
+}
+
+pub fn hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+pub fn run(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    progress: fn(&str) -> Option<(u32, u32)>,
+    report: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+    let mut child = hidden(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context(
+            "Could not start the selected engine. Check its path and dependencies in Setup.",
+        )?;
+    let (tx, rx) = mpsc::sync_channel(128);
+    reader(child.stdout.take().unwrap(), tx.clone());
+    reader(child.stderr.take().unwrap(), tx);
+    let mut error = String::new();
+    let mut last = String::new();
+    let mut exit = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("Cancelled");
+        }
+        if exit.is_none() {
+            exit = child.try_wait()?;
+        }
+        match rx.recv_timeout(Duration::from_millis(45)) {
+            Ok(line) => {
+                if let Some((n, total)) = progress(&line) {
+                    report(n as u64, total as u64);
+                }
+                let s = line.to_ascii_lowercase();
+                if s.contains("out of memory")
+                    || s.contains("alloc failed")
+                    || s.contains("cuda_error_out_of_memory")
+                {
+                    error="Out of memory. Try a smaller size, enable memory saving, or reduce training rank.".into();
+                } else if error.is_empty() && (s.contains("error") || s.contains("failed")) {
+                    error = line.chars().take(320).collect();
+                }
+                last = line.chars().take(320).collect();
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if exit.is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if exit.is_some() => break,
+            Err(_) => (),
+        }
+    }
+    let status = exit.context("Engine did not report an exit status")?;
+    ensure!(
+        status.success(),
+        "Engine stopped ({status}). {}",
+        if error.is_empty() { last } else { error }
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovery_is_explicit() {
+        let mut jobs = vec![Job::new(Task::Trainer(false), &[])];
+        jobs.push(Job::new(Task::Trainer(false), &jobs));
+        jobs[0].status = Status::Running;
+        assert!(jobs[0].id < jobs[1].id);
+        recover(&mut jobs);
+        assert!(jobs.iter().all(|j| j.status == Status::Interrupted));
+    }
+    #[test]
+    fn settings_replace_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("preferences.json");
+        atomic_bytes(&p, b"one").unwrap();
+        atomic_bytes(&p, b"two").unwrap();
+        assert_eq!(fs::read(p).unwrap(), b"two");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn processes_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let mut n = 0;
+        run(
+            Command::new("printf").arg("abc\rdef"),
+            &cancel,
+            |_| Some((1, 2)),
+            &mut |_, _| n += 1,
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let flag = Arc::new(cancel);
+        let f = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            f.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        assert!(
+            run(
+                Command::new("sleep").arg("5"),
+                &flag,
+                |_| None,
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert!(start.elapsed().as_secs() < 2);
+    }
+}

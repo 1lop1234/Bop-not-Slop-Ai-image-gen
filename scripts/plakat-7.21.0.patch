@@ -1,0 +1,225 @@
+--- a/src/api/mod.rs
++++ b/src/api/mod.rs
+@@ -1621,4 +1621,5 @@
+         crate::pipelines::sd_train::trainer::train_style_lora_sd(
+             crate::pipelines::sd_train::trainer::SdStyleTrainRequest {
++                caption_files: false, // Keep the upstream API on shared conditioning.
+                 model,
+                 device,
+--- a/src/cli/style.rs
++++ b/src/cli/style.rs
+@@ -53,4 +53,7 @@
+ #[derive(ClapArgs, Debug)]
+ pub struct TrainArgs {
++    /// Bop Not Slop: read optional per-image conditioning text from adjacent .txt files.
++    #[arg(long)]
++    pub bop_captions: bool,
+     /// Folder of style images to train on (3+ recommended; jpg/png).
+     #[arg(help_heading = "Training", long, value_name = "DIR")]
+@@ -294,4 +297,5 @@
+             use crate::pipelines::sd_train::trainer;
+             trainer::train_style_lora_sd(trainer::SdStyleTrainRequest {
++                caption_files: args.bop_captions,
+                 model: "sd15".to_string(),
+                 device,
+@@ -315,4 +319,5 @@
+             use crate::pipelines::sd_train::trainer;
+             trainer::train_style_lora_sd(trainer::SdStyleTrainRequest {
++                caption_files: args.bop_captions,
+                 model: "sd21".to_string(),
+                 device,
+@@ -336,4 +341,5 @@
+             use crate::pipelines::sd_train::trainer;
+             trainer::train_style_lora_sd(trainer::SdStyleTrainRequest {
++                caption_files: args.bop_captions,
+                 model: "sdxl".to_string(),
+                 device,
+--- a/src/pipelines/sd_core.rs
++++ b/src/pipelines/sd_core.rs
+@@ -263,5 +263,11 @@
+     /// Task-specific load (identity encoder, refiner, etc.) happens
+     /// on the wrapping pipeline that owns the `Arc<SdCore>`.
+-    pub async fn load(mut req: SdLoadRequest) -> Result<Self> {
++    pub async fn load(req: SdLoadRequest) -> Result<Self> {
++        Self::load_components(req, false).await
++    }
++
++    // Bop Not Slop training encodes the dataset before loading a separate
++    // trainable UNet. Avoid building a second, unused inference UNet.
++    pub(crate) async fn load_components(mut req: SdLoadRequest, encoders_only: bool) -> Result<Self> {
+         // Load-path profiler (Phase 1 of the 2.4 perf pass). Env-gated (dormant otherwise):
+         // `PLAKAT_PROFILE_LOAD=1` prints per-phase deltas to stderr, so we can see whether the
+@@ -504,4 +510,5 @@
+         let unet_in_channels = if is_inpaint { 9 } else { 4 };
+         let unet = match variant {
++            _ if encoders_only => SdUNet::EncodersOnly,
+             // v2.6: SD 1.5 defaults to plakat's OWN SDPA-accelerated UNet (`sd_train::unet`),
+             // verified output-equivalent to candle's (sd15.unet.out corr 1.00000). `PLAKAT_CANDLE_UNET=1`
+--- a/src/pipelines/sd_train/trainer.rs
++++ b/src/pipelines/sd_train/trainer.rs
+@@ -88,4 +88,5 @@
+ /// Inputs for [`train_style_lora_sd`].
+ pub struct SdStyleTrainRequest {
++    pub caption_files: bool,
+     pub model: String,
+     pub device: Device,
+@@ -162,4 +163,31 @@
+ const RESUME_WARMUP_STEPS: usize = 50;
+
++// Bop Not Slop: encode each distinct staged prompt once. Cloning Candle
++// tensors shares the storage across images. Phase B follows this same order.
++fn encode_conditions<T: Clone>(
++    req: &SdStyleTrainRequest,
++    encode: impl Fn(&str) -> Result<T>,
++) -> Result<Vec<T>> {
++    let mut cache: HashMap<String, T> = HashMap::new();
++    let mut conditions = Vec::with_capacity(req.images.len());
++    for image in &req.images {
++        let path = image.with_extension("txt");
++        let text = if req.caption_files && path.try_exists()? {
++            std::fs::read_to_string(path)?
++        } else {
++            req.trigger.clone()
++        };
++        if let Some(value) = cache.get(&text) {
++            conditions.push(value.clone());
++        } else {
++            let value = encode(&text)?;
++            cache.insert(text, value.clone());
++            conditions.push(value);
++        }
++    }
++    tracing::info!("Encoded {} distinct training prompts", cache.len());
++    Ok(conditions)
++}
++
+ /// Train a style LoRA on the SD UNet attention; write a kohya safetensors.
+ pub async fn train_style_lora_sd(req: SdStyleTrainRequest) -> Result<()> {
+@@ -175,5 +203,6 @@
+     let tag = if is_sd21 { "sd21-style-train" } else { "sd-style-train" };
+     let device = req.device.clone();
+-    let dtype = DType::BF16; // training base dtype; LoRA Vars stay F32
++    // Bop Not Slop: Candle 0.10.2 CPU matmul does not accept BF16.
++    let dtype = if device.is_cpu() { DType::F32 } else { DType::BF16 };
+
+     // --- Phase A: load SD, encode images + trigger, capture cfg + repo, drop.
+@@ -184,5 +213,5 @@
+     );
+     let (latents, text_emb, class_data, base_repo) = {
+-        let core = SdCore::load(SdLoadRequest {
++        let core = SdCore::load_components(SdLoadRequest {
+             model: req.model.clone(),
+             device: device.clone(),
+@@ -191,5 +220,5 @@
+             embeddings: Vec::new(),
+             vae_cache: None,
+-        })
++        }, true)
+         .await?;
+         let scale = core.variant.vae_scale();
+@@ -222,5 +251,5 @@
+             Ok(v)
+         };
+-        let text_emb = encode_text(&req.trigger)?;
++        let text_emb = encode_conditions(&req, &encode_text)?;
+         let latents = encode_imgs(&req.images)?;
+         // DreamBooth prior preservation (optional): encode the class set too.
+@@ -299,5 +328,5 @@
+         let a = abar[t];
+         let x_t = ((x0 * a.sqrt())? + (&noise * (1.0 - a).sqrt())?)?;
+-        let pred = unet.forward(&x_t, t as f64, &text_emb)?;
++        let pred = unet.forward(&x_t, t as f64, &text_emb[step % n])?;
+         // SD 1.5 predicts the noise ε; SD 2.1 predicts the velocity
+         // v = √ᾱ·ε − √(1−ᾱ)·x0. The schedule (ᾱ) is shared.
+@@ -349,5 +378,6 @@
+     use crate::pipelines::sdxl_unet::SdxlAddEmbedConfig;
+     let device = req.device.clone();
+-    let dtype = DType::BF16;
++    // Bop Not Slop: Candle 0.10.2 CPU matmul does not accept BF16.
++    let dtype = if device.is_cpu() { DType::F32 } else { DType::BF16 };
+
+     tracing::info!(
+@@ -356,6 +386,6 @@
+         req.trigger
+     );
+-    let (latents, hidden, pooled, add_time_ids, class_data, base_repo) = {
+-        let pipe = crate::pipelines::t2i::Pipeline::load(crate::pipelines::t2i::LoadRequest {
++    let (latents, conditions, add_time_ids, class_data, base_repo) = {
++        let pipe = crate::pipelines::t2i::Pipeline::load_components(crate::pipelines::t2i::LoadRequest {
+             model: req.model.clone(),
+             device: device.clone(),
+@@ -365,5 +395,5 @@
+             embeddings: Vec::new(),
+             vae_cache: None,
+-        })
++        }, true)
+         .await?;
+         let encode_text = |p: &str| -> Result<(Tensor, Tensor)> {
+@@ -392,5 +422,5 @@
+             Ok(v)
+         };
+-        let (hidden, pooled) = encode_text(&req.trigger)?;
++        let conditions = encode_conditions(&req, &encode_text)?;
+         let latents = encode_imgs(&req.images)?;
+         // DreamBooth prior preservation (optional): class set with class_prompt.
+@@ -411,5 +441,5 @@
+             crate::hf::resolve_alias(&req.model).to_string()
+         };
+-        (latents, hidden, pooled, add_time_ids, class_data, base_repo)
++        (latents, conditions, add_time_ids, class_data, base_repo)
+     };
+
+@@ -471,5 +501,6 @@
+         let a = abar[t];
+         let x_t = ((x0 * a.sqrt())? + (&noise * (1.0 - a).sqrt())?)?;
+-        let pred = unet.forward_sdxl(&x_t, t as f64, &hidden, &pooled, &add_time_ids)?;
++        let (hidden, pooled) = &conditions[step % n];
++        let pred = unet.forward_sdxl(&x_t, t as f64, hidden, pooled, &add_time_ids)?;
+         let mut loss = (&pred - &noise)?.sqr()?.mean_all()?.to_dtype(DType::F32)?;
+         // DreamBooth prior preservation (class loss on an independent sample).
+--- a/src/pipelines/sdxl_unet.rs
++++ b/src/pipelines/sdxl_unet.rs
+@@ -858,4 +858,6 @@
+ #[derive(Debug)]
+ pub enum SdUNet {
++    /// Bop Not Slop training needs only the VAE and text encoders in phase A.
++    EncodersOnly,
+     /// candle's stock UNet — `add_text_embeds` / `add_time_ids` are
+     /// ignored if the caller supplies them.
+@@ -884,4 +886,5 @@
+     ) -> Result<Tensor> {
+         match self {
++            SdUNet::EncodersOnly => candle_core::bail!("Denoising requires a loaded UNet"),
+             SdUNet::Sd(u) => u.forward(xs, timestep, encoder_hidden_states),
+             SdUNet::SdOwn(u) => match (add_text_embeds, add_time_ids) {
+@@ -920,4 +923,5 @@
+     ) -> Result<Tensor> {
+         match self {
++            SdUNet::EncodersOnly => candle_core::bail!("Denoising requires a loaded UNet"),
+             SdUNet::Sd(u) => u.forward_with_additional_residuals(
+                 xs,
+--- a/src/pipelines/t2i.rs
++++ b/src/pipelines/t2i.rs
+@@ -955,4 +955,9 @@
+     /// UNet) stay here.
+     pub async fn load(req: LoadRequest) -> Result<Self> {
++        Self::load_components(req, false).await
++    }
++
++    // Bop Not Slop uses the SDXL prompt encoder without a denoiser.
++    pub(crate) async fn load_components(req: LoadRequest, encoders_only: bool) -> Result<Self> {
+         let variant = Variant::detect(&req.model);
+         if variant.is_flux() {
+@@ -1028,5 +1033,5 @@
+                 v
+             };
+-        let core = crate::pipelines::sd_core::SdCore::load(
++        let core = crate::pipelines::sd_core::SdCore::load_components(
+             crate::pipelines::sd_core::SdLoadRequest {
+                 model: req.model.clone(),
+@@ -1037,4 +1042,5 @@
+                 vae_cache: req.vae_cache.clone(), // v0.32 phase 2: VAE share
+             },
++            encoders_only,
+         )
+         .await

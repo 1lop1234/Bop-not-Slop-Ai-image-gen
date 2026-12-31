@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.part
+*.safetensors
+*.gguf
+*.key
+.env
