@@ -35,6 +35,8 @@ pub struct State {
     pub page: Page,
     pub view: View,
     pub workers: Workers,
+    pub setup_attempted: bool,
+    pub updates: bop_not_slop::updates::Preferences,
     pub jobs: Vec<Job>,
     pub gen_settings: Generation,
     pub training: Training,
@@ -69,6 +71,7 @@ pub enum Pick {
 }
 
 pub enum Msg {
+    UpdateChecked(Result<String>),
     Recipe(Box<Recipe>),
     Loaded(Vec<Model>),
     Scanned(Vec<Model>),
@@ -118,6 +121,8 @@ pub struct Studio {
     start: Instant,
     pub preview: bool,
     pub history: usize,
+    pub checking_updates: bool,
+    dismiss_update: bool,
 }
 
 fn read<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result<T> {
@@ -171,18 +176,6 @@ impl Studio {
         setup(ctx);
         let mut state: State = read(&root.join("studio.json"))?;
         recover(&mut state.jobs);
-        if state.workers.trainer.as_os_str().is_empty()
-            && let Ok(exe) = std::env::current_exe()
-        {
-            let tool = exe.with_file_name(if cfg!(windows) {
-                "bop-trainer.exe"
-            } else {
-                "bop-trainer"
-            });
-            if tool.is_file() {
-                state.workers.trainer = tool;
-            }
-        }
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             root,
@@ -220,6 +213,8 @@ impl Studio {
             start,
             preview: false,
             history: 0,
+            checking_updates: false,
+            dismiss_update: false,
         };
         let index = app.root.join("catalog.json");
         app.spawn(move || Ok(Msg::Loaded(read(&index)?)));
@@ -439,6 +434,12 @@ impl Studio {
     }
     fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::UpdateChecked(result) => {
+                self.checking_updates = false;
+                self.s.updates.record(stamp(), result);
+                self.ctx.request_repaint();
+                self.save_state();
+            }
             Msg::Recipe(r) => match r.resolve(&self.models) {
                 Ok((mut g, note)) => {
                     let old = &self.s.gen_settings;
@@ -534,6 +535,51 @@ impl Studio {
             },
         }
     }
+    pub fn check_updates(&mut self) {
+        if !self.checking_updates {
+            self.checking_updates = true;
+            self.dismiss_update = false;
+            self.spawn(|| Ok(Msg::UpdateChecked(bop_not_slop::updates::check())));
+        }
+    }
+    pub fn installing(&self, trainer: bool) -> bool {
+        self.s.jobs.iter().rev().any(|j| {
+            matches!(j.status, Status::Running | Status::Waiting)
+                && match j.task {
+                    Task::AutoRenderer | Task::Renderer(_) => !trainer,
+                    Task::AutoTrainer | Task::Trainer(_) => trainer,
+                    _ => false,
+                }
+        })
+    }
+    fn start_services(&mut self) {
+        if !self.s.setup_attempted {
+            self.s.setup_attempted = true;
+            let mut plan = bop_not_slop::bootstrap::plan(&self.s.workers);
+            if self.installing(true) {
+                plan.retain(|t| !matches!(t, Task::AutoTrainer));
+            }
+            if self.installing(false) {
+                plan.retain(|t| !matches!(t, Task::AutoRenderer));
+            }
+            for task in plan {
+                let job = Job::new(task, &self.s.jobs);
+                self.s.jobs.push(job);
+            }
+            self.save_state();
+            self.ctx.request_repaint();
+        }
+        if !self.checking_updates
+            && let Some(wait) = self.s.updates.next_check(stamp())
+        {
+            if wait.is_zero() {
+                self.check_updates();
+            } else {
+                self.ctx
+                    .request_repaint_after(wait.min(Duration::from_secs(3600)));
+            }
+        }
+    }
     fn tick(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             self.handle(m);
@@ -595,6 +641,23 @@ impl Studio {
                                 } else {
                                     self.s.detector = Some(c.output);
                                 }
+                            }
+                            Task::AutoRenderer => {
+                                if self.s.workers.renderer.as_os_str().is_empty() {
+                                    self.s.workers.renderer = c.output;
+                                }
+                                note = "Renderer verified and ready.".into();
+                            }
+                            Task::AutoTrainer => {
+                                if self.s.workers.trainer.as_os_str().is_empty() {
+                                    self.s.workers.trainer = c.output;
+                                }
+                                note = if self.s.workers.renderer.as_os_str().is_empty() {
+                                    "Trainer ready. Retry renderer setup in Queue.".into()
+                                } else {
+                                    "Setup complete. Add your own model or get the SDXS starter."
+                                        .into()
+                                };
                             }
                             Task::Renderer(_) => self.s.workers.renderer = c.output,
                             Task::Trainer(_) => self.s.workers.trainer = c.output,
@@ -780,7 +843,35 @@ impl Studio {
                     });
                 });
             });
-        if !self.note.is_empty() || self.pending != 0 {
+        if !self.dismiss_update
+            && let Some(tag) = self.s.updates.available()
+        {
+            TopBottomPanel::top("release")
+                .frame(
+                    Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(Margin::symmetric(18, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(col, format!("Bop Not Slop {tag} is available"));
+                        ui.hyperlink_to("Download from GitHub  ↗", bop_not_slop::updates::PAGE);
+                        if ui.small_button("Later").clicked() {
+                            self.dismiss_update = true;
+                        }
+                    });
+                });
+        }
+        let preparing = self
+            .active
+            .as_ref()
+            .and_then(|a| self.s.jobs.iter().rev().find(|j| j.id == a.id))
+            .and_then(|j| match j.task {
+                Task::AutoRenderer => Some("Getting the renderer for this computer…"),
+                Task::AutoTrainer => Some("Getting the LoRA trainer…"),
+                _ => None,
+            });
+        if preparing.is_some() || !self.note.is_empty() || self.pending != 0 {
             TopBottomPanel::bottom("notice")
                 .frame(
                     Frame::new()
@@ -789,7 +880,10 @@ impl Studio {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.small_button("×").clicked() {
+                        if preparing.is_some() && ui.button("View queue").clicked() {
+                            self.s.page = Page::Queue;
+                        }
+                        if !self.note.is_empty() && ui.small_button("×").clicked() {
                             self.note.clear();
                         }
                         if self.pending > 0 {
@@ -797,8 +891,10 @@ impl Studio {
                         }
                         let text = if self.pending != 0 {
                             "Searching catalogs…"
-                        } else {
+                        } else if self.failed {
                             &self.note
+                        } else {
+                            preparing.unwrap_or(&self.note)
                         };
                         ui.add(
                             Label::new(RichText::new(text).color(if self.failed {
@@ -827,6 +923,12 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Draw the first frame before scheduling network and installer work.
+        if self.elapsed > 0.0 {
+            self.start_services();
+        } else {
+            ctx.request_repaint();
+        }
         self.draw(ctx);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -860,6 +962,56 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(15));
         }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "Fetch both published components, validate first launch and reopen without setup"]
+    fn live_first_run() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_owned();
+        let mut app = Studio::new(&Context::default(), root.clone(), Instant::now())?;
+        app.s.updates.automatic = false;
+        app.start_services();
+        assert!(app.installing(false) && app.installing(true));
+        spin(&mut app, |a| !a.installing(false) && !a.installing(true))?;
+        for job in &app.s.jobs {
+            anyhow::ensure!(job.status == Status::Done, "{}", job.note);
+        }
+        let workers = app.s.workers.clone();
+        assert!(workers.trainer.is_file() && workers.renderer.is_file());
+        drop(app);
+        let mut app = Studio::new(&Context::default(), root, Instant::now())?;
+        app.start_services();
+        assert!(!app.installing(true) && !app.installing(false));
+        assert_eq!(app.s.workers.trainer, workers.trainer);
+        assert_eq!(app.s.workers.renderer, workers.renderer);
+        assert_eq!(app.s.jobs.len(), 2);
+        Ok(())
+    }
+    #[test]
+    fn first_run_is_idempotent_and_respects_update_opt_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = Studio::new(&Context::default(), dir.path().into(), Instant::now())?;
+        app.s.updates.automatic = false;
+        app.start_services();
+        app.start_services();
+        assert!(!app.checking_updates);
+        let count = app.s.jobs.len();
+        assert_eq!(count, bop_not_slop::bootstrap::plan(&app.s.workers).len());
+        drop(app);
+        let mut app = Studio::new(&Context::default(), dir.path().into(), Instant::now())?;
+        app.start_services();
+        assert!(!app.checking_updates);
+        assert_eq!(app.s.jobs.len(), count);
+        assert!(app.s.jobs.iter().all(|j| j.status == Status::Interrupted));
+        Ok(())
+    }
+    #[test]
+    fn migration_preserves_custom_worker_paths() -> Result<()> {
+        let old = br#"{"workers":{"renderer":"custom/sd-cli","trainer":"local/trainer"}}"#;
+        let s: State = serde_json::from_slice(old)?;
+        assert!(s.updates.automatic);
+        assert!(bop_not_slop::bootstrap::plan(&s.workers).is_empty());
         Ok(())
     }
     #[test]

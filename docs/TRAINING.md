@@ -3,7 +3,7 @@
 Open **Train** and choose an ordinary folder containing at least three PNG, JPEG or WebP files. Keep the images directly inside the folder. A name like `Cloud studies` works. The original directory stays untouched. The app reads image dimensions and matching UTF-8 `.txt` files, skips subfolders and links, and warns about unreadable images, crops or missing captions.
 
 1. Select **SD 1.5**, **SD 2.1** or **SDXL**. Training uses the worker's standard base for that family. Choosing a specific local checkpoint in Create does not change the training base. See the source and licensing information below before starting.
-2. Enter a short trigger such as `in cloudglass style`. With **Use .txt captions with trigger** enabled on the bundled Bop trainer, `sky.jpg` can use `sky.txt`. The trigger comes first and is added only if the caption does not already begin with it. Missing or unusable captions fall back to the trigger. Without that option the entire set shares the trigger.
+2. Enter a short trigger such as `in cloudglass style`. With **Use .txt captions with trigger** enabled on the managed Bop trainer, `sky.jpg` can use `sky.txt`. The trigger comes first and is added only if the caption does not already begin with it. Missing or unusable captions fall back to the trigger. Without that option the entire set shares the trigger.
 3. Check the crop and step count. Preparation applies image orientation, center crops to a square, composites transparency on white and resizes with Lanczos. Wide subjects may lose important details at the edges. For better control, import your own square crops. The worker sees one staged copy per image. The app removes these temporary files after completion or cancellation. A hard crash can leave temporary files under the local run directory.
 4. Choose repeats. For example, nine images and ten repeats give 90 optimizer steps. A higher count can overfit. A larger rank adds capacity and costs memory. The displayed memory budget is a rough estimate and does not measure device allocations. Start small if memory is tight.
 5. Start training. Preliminary steps load the base, encode prompts and images, then prepare the trainable UNet. The progress counter tracks completed optimizer steps. At completion the app checks the Kohya adapter structure, tensor sizes, rank, alpha, finite values and nonzero updates before adding it to the library. Use it with the matching generation family and trigger.
@@ -31,11 +31,11 @@ Without a prepared cache, the local worker uses [Plakat's Hugging Face aliases](
 
 ## Native engine and build
 
-The separate Rust worker is based on [Plakat 7.21.0](https://github.com/vulogov/plakat/releases/tag/v7.21.0) and Candle 0.10.2. Keep `bop-trainer` or `bop-trainer.exe` next to the studio executable. Use Setup to choose a different trusted build.
+The separate Rust worker is based on [Plakat 7.21.0](https://github.com/vulogov/plakat/releases/tag/v7.21.0) and Candle 0.10.2. The studio downloads the matching verified trainer on first use. Use Setup to choose a different trusted build.
 
 | Worker | What to expect |
 | --- | --- |
-| Bundled x64 CPU | Uses FP32 for training. The original Plakat 7.21.0 CPU build failed with unsupported BF16 matrix multiplication on Linux. |
+| Managed x64 CPU | Uses FP32 for training. The original Plakat 7.21.0 CPU build failed with unsupported BF16 matrix multiplication on Linux. |
 | Optional Linux x64 CUDA download | Requires NVIDIA hardware with BF16 support and compatible CUDA 12.4 libraries. Only shared trigger conditioning is available in the upstream build. |
 | Optional Apple Silicon Metal download | Requires a compatible Metal environment. Only shared trigger conditioning is available in the upstream build. |
 | Patched CUDA or Metal build | Build the worker with the corresponding feature for per-image captions. Neither GPU path has been validated on hardware here. |
@@ -83,6 +83,6 @@ The comparison used stable-diffusion.cpp 400a530, the SD 1.5 EMA-only FP16 check
 
 ### Corresponding source
 
-The accompanying `trainer-source.tar.gz` contains the complete modified `plakat-7.21.0/` tree, the original Plakat crate, the pinned Rust toolchain, build script, patch, notices and 432 dependency source crates used by the CPU builds. The original crate SHA-256 is `549e2c9a7491ccefe92854c0fa1c1e8520e151f32f115fddaa82eb3122b035a9`. The dependency set is the union of Cargo's locked Linux and Windows x64 GNU metadata with default features disabled. Each crate was checked against its Cargo.lock checksum. The .crate files are compressed tar archives. No training data, credentials or model weights are included.
+The [corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.1.1/trainer-source.tar.gz) contains the complete modified `plakat-7.21.0/` tree, the original Plakat crate, the pinned Rust toolchain, build script, patch, notices and 432 dependency source crates used by the CPU builds. The original crate SHA-256 is `549e2c9a7491ccefe92854c0fa1c1e8520e151f32f115fddaa82eb3122b035a9`. The dependency set is the union of Cargo's locked Linux and Windows x64 GNU metadata with default features disabled. Each crate was checked against its Cargo.lock checksum. The .crate files are compressed tar archives. No training data, credentials or model weights are included.
 
 The build script reads the supplied original crate from `target/`, checks the digest, and applies the patch in a fresh directory. `BOP_PREPARE_ONLY=1` stops after patching. The prepared source matched the tested Rust source tree. Use the development profile to reproduce the test configuration. A fresh build can contact the Cargo registry. Packaging stripped symbols after compilation. Redistribute the matching source archive and notices when offering the compiled worker.

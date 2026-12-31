@@ -251,7 +251,7 @@ impl Studio {
                         }
                         hint(
                             ui,
-                            "Starting fresh? Choose a renderer and a one-step starter model.",
+                            "Starting fresh? Get the SDXS starter in Setup for quick drafts.",
                         );
                         if primary(ui, "Open setup", col).clicked() {
                             self.s.page = Page::Setup;

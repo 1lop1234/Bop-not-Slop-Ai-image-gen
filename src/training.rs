@@ -2,6 +2,7 @@
 //! Prepare and verification do disk work and belong on the worker thread.
 pub mod cache;
 mod engine;
+mod managed;
 pub use engine::{CUDA_ENGINE_INFO, ENGINE_INFO, VERSION, install_cuda_engine, install_engine};
 
 use anyhow::{Context, Result, ensure};

@@ -1,14 +1,17 @@
-BOP NOT SLOP    /    0.1.0 PREVIEW
+BOP NOT SLOP    /    0.1.1 PREVIEW
 
-Extract the archive before starting. Open Bop Not Slop.exe on Windows or
-bop-not-slop on Linux. Leave bop-trainer beside the app. You only need
-to open the studio.
+Download BopNotSlop.exe and open it. The studio installs the renderer
+and trainer automatically. The Windows build is an unsigned preview.
+Watch progress in Queue. Select Retry if a download was interrupted.
+
+The studio checks GitHub daily and tells you when a newer stable
+version is available. You control when to replace the app. Manage
+update checks in Setup.
 
 For a first image
 
-1. Open Setup. Install one renderer. Choose CUDA 12 with a matching
-   NVIDIA driver, Vulkan on a supported graphics card or CPU as a fallback.
-   Open Queue to see if the download has finished.
+1. Wait for the renderer to finish installing. If you prefer CUDA,
+   choose it in Setup on a compatible NVIDIA computer.
 2. If you have models, open Library and add an existing folder. Otherwise
    review the starter SDXS terms in Setup and choose Download.
 3. Open Create and select the base model. For SDXS use 512 pixels,
@@ -25,7 +28,7 @@ Use a compatible standard checkpoint for LoRAs. SDXS is for quick drafts.
 For training
 
 Start with at least three images in a normal folder. The folder can
-have any name. The Train page controls repeats. The bundled CPU trainer
+have any name. The Train page controls repeats. The CPU trainer
 is experimental and can take a long time, even at small sizes.
 
 For SD 1.5, review the model terms and use Prepare training files in

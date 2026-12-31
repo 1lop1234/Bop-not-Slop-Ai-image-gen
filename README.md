@@ -1,17 +1,25 @@
 # Bop Not Slop
 
-A Rust desktop studio for finding models, making images and training style LoRAs. **0.1.0 is an experimental preview.** Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
+A Rust desktop studio for finding models, making images and training style LoRAs. **0.1.1 is an experimental preview.** Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
+
+**[Download BopNotSlop.exe for Windows x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop.exe)** · [Linux x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop-Linux-x64) · [Release notes](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/latest)
 
 ![Discover with the Ice theme and an empty local library](docs/discover.png)
 
 ## Start here
 
-If you have the portable build, extract the entire archive. Open **Bop Not Slop.exe** on Windows or **bop-not-slop** on Linux. Keep the trainer beside it. The Windows app uses the GUI subsystem and starts workers with the console hidden. No batch file, Python environment or local web server is required.
-
-1. In **Setup**, choose a renderer. Vulkan is an option for AMD, Intel and NVIDIA. CUDA 12 requires a matching NVIDIA setup. CPU is a fallback for x64. The download is verified before use.
+1. Download and open **BopNotSlop.exe**. On Linux, allow the downloaded file to run as a program first. Keep the computer online for initial setup. The studio opens immediately and queues a verified renderer and trainer in the background. You can keep browsing while they download. Windows needs about 61 to 64 MB of additional downloads on a typical first run. No archive extraction, Python, batch file or administrator install is required. The Windows preview is unsigned.
 2. **Already have models?** Add your existing Forge folder in Library. The app reads supported SafeTensors and GGUF files in place. **Starting fresh?** Review the optional SDXS model card in Setup and download the 683 MB starter for quick drafts. It works best at 512 × 512 with one step and CFG 1. Use a standard matching base for LoRAs.
 3. In **Create**, choose your checkpoint, write a prompt and generate. Open Queue for progress and cancellation. History saves the output and recipe locally. Use the same seed to compare changes.
-4. To train, open **Train** and choose an ordinary folder with at least three pictures. Select repeats in the interface. For SD 1.5, **Setup → Prepare training files** downloads a verified 2.14 GB training base. Other configurations fetch uncached weights through the trainer and need several GB of storage. The bundled CPU trainer is slow and memory intensive. Read the [training guide](docs/TRAINING.md) before a large job.
+4. To train, open **Train** and choose an ordinary folder with at least three pictures. Select repeats in the interface. For SD 1.5, **Setup → Prepare training files** downloads a verified 2.14 GB training base. Other configurations fetch uncached weights through the trainer and need several GB of storage. The CPU trainer is slow and memory intensive. Read the [training guide](docs/TRAINING.md) before a large job.
+
+## Setup and updates
+
+The studio checks GitHub Releases at launch if the last successful check was at least 24 hours ago. An open session also checks when the interval expires. A failed check leaves local work available and retries after an hour. Choose **Setup → Check now** for a manual check, or turn off **Check for updates daily**. A newer stable version shows a banner linking to the official release page. Quit the app and replace the executable when convenient. It never silently installs a new app.
+
+First setup tries Vulkan where available and falls back to CPU on supported x64 hosts. You can switch to CUDA in Setup. Existing engine selections stay intact. If an installation was interrupted, open **Queue → Retry**. You can also choose **Setup → Set up missing components**. If you moved a previously selected worker, choose its new path in Setup.
+
+**Upgrading from 0.1.0**  Launch the new executable using the same OS account. Keep the old folder if Setup shows an engine there, or use Setup to install a managed copy before removing it. Local settings, projects and library entries remain in the user data directory.
 
 ## What's in the studio
 
@@ -42,8 +50,9 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The default build produces the studio in `target/release`. Open Setup to install the renderer. To build the additional Rust training executable, use [the trainer build instructions](docs/TRAINING.md). Place the result beside the studio or select it in Setup. The Bash script is a maintainer build tool.
+The default build produces the studio in `target/release`. It uses the same first run setup as the downloads. To build a custom Rust training executable, use [the trainer build instructions](docs/TRAINING.md) and select the result in Setup. The Bash script is a maintainer build tool.
 
+- [Update policy, downloads and checksums](docs/UPDATES.md)
 - [Checks and performance](docs/VERIFICATION.md)
 - [Renderer, models and refinement](docs/GENERATION.md)
 - [Catalog behavior and recovery](docs/CATALOG.md)

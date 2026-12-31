@@ -2,7 +2,22 @@
 
 These results are from a shared Debian 13 x64 environment with a four CPU quota and 16 GiB memory limit. Other compiles and inference jobs ran concurrently. Times can vary substantially. The test machine had no GPU available for native performance measurements.
 
-## Results
+## 0.1.1 setup and updates
+
+The Linux and Windows x64 release builds completed. The Windows binary uses the GUI subsystem. The two public Windows links returned files identical to the local build. The hosted Windows trainer download matched its expected hash. Windows execution and driver behavior still require native testing.
+
+All 44 default release tests passed. Formatting and Clippy with warnings denied passed. Offscreen rendering covered seven pages at both sizes. Separate live Linux checks downloaded and probed the renderer, started the trainer, reused the installed trainer and completed the first run queue in a fresh profile. Reopening the same profile preserved both paths and scheduled no duplicate installation. The live setup test took 16.68 seconds on this connection. This measures installation, not window startup.
+
+Run the following opt-in checks on a supported x64 host with internet access. The setup tests download and run the workers. The last command needs a published release.
+
+```sh
+cargo test --locked --release --lib live_render_setup -- --ignored --nocapture
+cargo test --locked --release --lib live_trainer -- --ignored --nocapture
+cargo test --locked --release --bin bop-not-slop live_first_run -- --ignored --nocapture
+cargo test --locked --release --lib live_update_endpoint -- --ignored --nocapture
+```
+
+## 0.1.0 baseline
 
 | Check | Observation |
 | --- | --- |
@@ -36,4 +51,4 @@ For the render and restart test, set `BOP_SD_CLI` to an absolute path to the sup
 
 ## Limits
 
-There is no matched speed or quality comparison against Forge or Kohya yet. CPU training is experimental and slow. The included training executable uses a development profile with optimizations for key numerical dependencies. Its peak memory can exceed the displayed GPU estimate. Native display startup, user interaction on Windows, the GPU paths, SDXL end to end, positive hand detection and online resume after a real provider disconnect all need further testing. A separate portable recipe only restores available indexed weights and supported settings. Compare any model found by filename manually when no content hash is available.
+There is no matched speed or quality comparison against Forge or Kohya yet. CPU training is experimental and slow. The managed training executable uses a development profile with optimizations for key numerical dependencies. Its peak memory can exceed the displayed GPU estimate. Native display startup, user interaction on Windows, the GPU paths, SDXL end to end, positive hand detection and online resume after a real provider disconnect all need further testing. A separate portable recipe only restores available indexed weights and supported settings. Compare any model found by filename manually when no content hash is available.

@@ -41,6 +41,8 @@ pub enum Task {
     Generate(Box<Generation>, Option<u64>),
     Train(Training),
     Download(Box<Model>),
+    AutoRenderer,
+    AutoTrainer,
     Renderer(String),
     Trainer(bool),
     TrainingBase,
@@ -62,6 +64,8 @@ impl Task {
             Self::Train(t) => format!("Train  /  {}", t.trigger),
             Self::Download(m) => format!("Install  /  {}", m.name),
             Self::Weight(name) => format!("Get  /  {name}"),
+            Self::AutoRenderer => "First setup  /  Renderer".into(),
+            Self::AutoTrainer => "First setup  /  LoRA trainer".into(),
             Self::Renderer(name) => format!("Set up  /  {name}"),
             Self::TrainingBase => "Download SD 1.5 training base".into(),
             Self::Trainer(cuda) => format!("Set up  /  Plakat{}", if *cuda { " CUDA" } else { "" }),
@@ -222,6 +226,8 @@ fn execute(
             }
             path
         }
+        Task::AutoRenderer => crate::bootstrap::install_renderer(&engines, cancel, report)?,
+        Task::AutoTrainer => training::install_engine(&engines, cancel, report)?,
         Task::Renderer(name) => {
             let engine = generation::engines()
                 .into_iter()
@@ -255,6 +261,7 @@ fn execute(
             let dir = runs.join(id.to_string());
             fs::create_dir_all(&dir)?;
             let mut prepared = training::prepare_cancelable(&t, &workers.trainer, &dir, cancel)?;
+            prepared.command.current_dir(&dir);
             let cache = root.join("training-base");
             if t.base == "sd15" && training::cache::ready(&cache) {
                 prepared.command.env("PLAKAT_CACHE_DIR", &cache);

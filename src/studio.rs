@@ -22,25 +22,31 @@ impl Studio {
                         section(ui,"01   /   Generation");
                         title(ui,"Choose an engine");
                         hint(ui,format!("{}\nNative sd-cli  ·  {}",self.hardware,generation::RELEASE));
-                        if self.s.workers.renderer.as_os_str().is_empty(){hint(ui,"Choose Vulkan for general GPU support. CUDA requires compatible NVIDIA drivers. CPU is slower.");}
+                        if !self.installing(false)&&!self.installing(true)&&!bop_not_slop::bootstrap::plan(&self.s.workers).is_empty()&&full(ui,"Set up missing components").clicked(){
+                            self.s.setup_attempted=false; self.ctx.request_repaint();
+                        }
+                        if self.installing(false){hint(ui,"Renderer setup in progress. View Queue for details.");}
+                        else if self.s.workers.renderer.as_os_str().is_empty(){hint(ui,"Choose Vulkan for general GPU support. CUDA requires compatible NVIDIA drivers. CPU is slower.");}
+
                         else{hint(ui,format!("Active   ·   {}",self.s.workers.renderer.display()));}
                         for e in generation::engines(){
                             rule(ui);
                             ui.label(&e.name);
-                            if full(ui,&format!("Install   ·   {}",bytes(e.bytes))).clicked(){self.enqueue(Task::Renderer(e.name));}
+                            if !self.installing(false)&&full(ui,&format!("Install   ·   {}",bytes(e.bytes))).clicked(){self.enqueue(Task::Renderer(e.name));}
                         }
                         if full(ui,"Locate sd-cli").clicked(){self.pick(Pick::Renderer);}
                         ui.hyperlink_to("Renderer source & license  ↗","https://github.com/leejet/stable-diffusion.cpp");
                         rule(ui);
                         section(ui,"Training");
                         hint(ui,format!("Plakat {}  ·  choose a build compatible with your device.",training::VERSION));
+                        if self.installing(true){hint(ui,"Trainer setup in progress. View Queue for details.");}
                         if !self.s.workers.trainer.as_os_str().is_empty(){hint(ui,self.s.workers.trainer.display().to_string());}
                         for (label,cuda) in [(training::CUDA_ENGINE_INFO,true),(training::ENGINE_INFO,false)]{
-                            if !label.is_empty()&&full(ui,&format!("Install  ·  {label}")).clicked(){self.enqueue(Task::Trainer(cuda));}
+                            if !label.is_empty()&&!self.installing(true)&&full(ui,&format!("Install  ·  {label}")).clicked(){self.enqueue(Task::Trainer(cuda));}
                         }
                         if full(ui,"Locate Plakat").clicked(){self.pick(Pick::Trainer);}
                         hint(ui,"Only choose trusted executables. Both workers run with your local permissions.");
-                        ui.hyperlink_to("Trainer source & license  ↗","https://github.com/vulogov/plakat");
+                        ui.hyperlink_to("Trainer source & license  ↗","https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.1.1/trainer-licenses");
                         rule(ui);
                         section(ui,"SD 1.5 training base");
                         hint(ui,"Optional download for offline training. Includes the CLIP tokenizer. Review both sources first.");
@@ -67,6 +73,16 @@ impl Studio {
                     card().show(&mut cols[2],|ui|{
                         ui.set_min_width(ui.available_width());
                         section(ui,"03   /   Preferences");
+                        title(ui,&format!("Bop Not Slop  {}",bop_not_slop::updates::CURRENT));
+                        ui.checkbox(&mut self.s.updates.automatic,"Check for updates daily");
+                        if self.checking_updates{hint(ui,"Checking GitHub…");}
+                        else{
+                            hint(ui,self.s.updates.status(stamp()));
+                            if full(ui,"Check now").clicked(){self.check_updates();}
+                        }
+                        ui.hyperlink_to("Release notes & downloads  ↗",bop_not_slop::updates::PAGE);
+                        ui.hyperlink_to("Third-party notices  ↗","https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.1.1");
+                        rule(ui);
                         title(ui,"Workspace");
                         hint(ui,format!("First UI pass   ·   {:.0} ms",self.elapsed));
                         hint(ui,self.root.display().to_string());
@@ -85,7 +101,7 @@ impl Studio {
                         ui.checkbox(&mut self.s.view.animate,"Rotate galaxy");
                         hint(ui,"Drag to rotate. Use arrows to select a model and / to search.");
                         rule(ui);
-                        hint(ui,"Bop Not Slop   ·   0.1.0 preview");
+
                         hint(ui,"Your prompts, training images and history stay on this device. Provider searches and downloads require network access.");
                     });
                 });
@@ -148,7 +164,7 @@ impl Studio {
     }
     fn submit(&mut self) {
         let mut g = self.s.gen_settings.clone();
-        if self.s.workers.renderer.as_os_str().is_empty() {
+        if self.s.workers.renderer.as_os_str().is_empty() && !self.installing(false) {
             self.s.page = Page::Setup;
             self.error("Install or locate a renderer first.");
             return;
@@ -588,7 +604,11 @@ impl Studio {
                     let msg = if self.active.is_some() {
                         "Job in progress"
                     } else if self.s.workers.renderer.as_os_str().is_empty() {
-                        "Choose a renderer in Setup"
+                        if self.installing(false) {
+                            "Preparing the renderer…"
+                        } else {
+                            "Choose a renderer in Setup"
+                        }
                     } else {
                         "Describe an image to begin"
                     };
@@ -675,7 +695,7 @@ impl Studio {
             section(ui, "Trigger phrase");
             ui.add(TextEdit::singleline(&mut t.trigger).desired_width(f32::INFINITY));
             ui.checkbox(&mut t.captions, "Use .txt captions with trigger");
-            hint(ui, "Per image captions require the bundled trainer.");
+            hint(ui, "Per image captions require the Bop trainer.");
             ui.add(Slider::new(&mut t.repeats, 1..=100).text("Repeats"));
             ui.add(Slider::new(&mut t.rank, 1..=64).text("Rank"));
             ui.add(
@@ -709,7 +729,7 @@ impl Studio {
             if filename(&self.s.workers.trainer).starts_with("bop-trainer") {
                 hint(
                     ui,
-                    "Bundled CPU training is experimental. It uses system RAM and can take much longer than GPU training. Try SD 1.5 with 256 px first.",
+                    "CPU training is experimental. It uses system RAM and can take much longer than GPU training. Try SD 1.5 with 256 px first.",
                 );
             }
             if filename(&self.s.workers.trainer)
@@ -723,7 +743,9 @@ impl Studio {
             if resume {
                 self.pick(Pick::Resume);
             }
-            if self.s.workers.trainer.as_os_str().is_empty() {
+            if self.s.workers.trainer.as_os_str().is_empty() && self.installing(true) {
+                hint(ui, "Preparing your trainer…");
+            } else if self.s.workers.trainer.as_os_str().is_empty() {
                 if full(ui, "Set up the trainer").clicked() {
                     self.s.page = Page::Setup;
                 }

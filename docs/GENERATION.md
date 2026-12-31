@@ -4,7 +4,7 @@ The Rust desktop app prepares an isolated job directory, constructs an argument 
 
 ## First image
 
-1. Open Setup and choose a renderer compatible with your OS and graphics driver. Choose CPU for compatibility testing on x64. On a multi-GPU system, leave the backend set to auto unless you know the corresponding device names.
+1. Let the studio set up its renderer or select another backend in Setup. Choose CPU for compatibility testing on x64. On a multi-GPU system, leave the backend set to auto unless you know the corresponding device names.
 2. Choose your own compatible checkpoint or review the [SDXS model card](https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF) and terms before downloading the optional 683 MB draft model. The card declares OpenRAIL++. Use SDXS with one step, CFG 1, automatic sampling and a 512 × 512 canvas. Its tiny architecture favors drafts. Use a matching standard SD checkpoint for typical artist LoRAs and image editing.
 3. In Create, enter a prompt and generate. A completed PNG has no embedded prompt or private filesystem paths. Keep your project history for the settings.
 4. To adapt an image, select a source image and a mask matching either the source dimensions or the output canvas. White requests changes and black protects the original. Gray feathers the transition. For matching canvas dimensions, the adapter restores protected pixels after decoding so even VAE reconstruction cannot alter those areas. Changing the canvas size resizes the source.

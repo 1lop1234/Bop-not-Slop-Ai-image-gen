@@ -49,7 +49,7 @@ const DEFAULT: Option<Build> = if cfg!(all(target_os = "macos", target_arch = "a
 
 pub const ENGINE_INFO: &str = match DEFAULT {
     Some(build) => build.info,
-    None => "",
+    None => super::managed::INFO,
 };
 pub const CUDA_ENGINE_INFO: &str = if X64_LINUX { CUDA.info } else { "" };
 
@@ -58,6 +58,9 @@ pub fn install_engine(
     cancel: &AtomicBool,
     progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
+    if DEFAULT.is_none() {
+        return super::managed::install(root, cancel, progress);
+    }
     install(
         DEFAULT.context("Use the packaged Bop trainer or a GPU build of Plakat 7.21.0.")?,
         root,
