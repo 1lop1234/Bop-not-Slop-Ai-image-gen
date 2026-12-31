@@ -1,0 +1,122 @@
+name: BNO desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      screens:
+        description: Capture the seven pages at two window sizes
+        type: boolean
+        default: true
+      attach:
+        description: Attach both checked apps to the existing release for this tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            file: BopNotSlop-Linux-x64
+            binary: bop-not-slop
+          - runner: windows-2025
+            file: BopNotSlop.exe
+            binary: bop-not-slop.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the Windows SDK resource compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $rc = Get-ChildItem "$sdk\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw "Windows SDK rc.exe missing" }
+          "RC=$($rc.FullName)" >> $env:GITHUB_ENV
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install "$(tr -d '\r\n' < rust-toolchain)" --profile minimal --component rustfmt,clippy --no-self-update
+          rustc -vV
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release
+          key: bno-v1-${{ matrix.runner }}-${{ runner.arch }}-release-${{ hashFiles('rust-toolchain', 'Cargo.lock', 'Cargo.toml') }}
+      - name: Check, test and build
+        run: bash scripts/check.sh release
+      - name: Verify desktop artifact
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          APP: ${{ matrix.file }}
+          BIN: ${{ matrix.binary }}
+        run: |
+          mkdir -p dist/desktop
+          cp "target/release/$BIN" "dist/desktop/$APP"
+          cmp "target/release/$BIN" "dist/desktop/$APP"
+          bash scripts/verify-desktop.sh "dist/desktop/$APP" > "dist/desktop/$APP.sha256"
+      - name: Capture offline screenshots
+        if: runner.os == 'Linux' && inputs.screens
+        run: bash scripts/check.sh screens
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux' && inputs.screens
+        with:
+          name: screenshots
+          path: target/bno-screens/*.png
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: desktop-${{ runner.os }}
+          path: dist/desktop/
+          if-no-files-found: error
+
+  attach:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && inputs.attach
+    needs: desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: desktop
+      - name: Verify both exact files and match the tagged version
+        run: |
+          set -euo pipefail
+          python3 -c 'import os,tomllib; v=tomllib.load(open("Cargo.toml","rb"))["package"]["version"]; assert "v"+v==os.environ["GITHUB_REF_NAME"]'
+          cat desktop/BopNotSlop.exe.sha256 desktop/BopNotSlop-Linux-x64.sha256 > desktop/SHA256SUMS.txt
+          bash scripts/verify-desktop.sh --manifest desktop
+      - name: Attach without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" desktop/BopNotSlop.exe desktop/BopNotSlop-Linux-x64 desktop/SHA256SUMS.txt

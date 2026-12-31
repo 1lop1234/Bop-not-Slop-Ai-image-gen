@@ -270,7 +270,7 @@ fn provider_tokens_cannot_go_to_unexpected_hosts_or_paths() -> Result<()> {
         let url = url::Url::parse(&search_url(source, query)?)?;
         assert_eq!(url.query_pairs().next().unwrap().1, query);
         assert_eq!(url.query_pairs().count(), 1);
-        assert!(search(source, "", "", Kind::Lora, None).is_err());
+        assert!(super::tensor::supports(source));
     }
     Ok(())
 }
@@ -280,6 +280,7 @@ fn family_warnings_distinguish_unknown_and_related_variants() {
     let model = fixture(&weights("lora_unet.foo"));
     for (family, expected) in [
         ("SDXL 1.0", Some(true)),
+        ("SDXL", Some(true)),
         ("SD 1.5", Some(false)),
         ("Illustrious", None),
         ("Unknown", None),
@@ -485,5 +486,354 @@ fn reject_a_dangling_staging_link() -> Result<()> {
         .is_err()
     );
     assert!(!outside.exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Read four public popularity feeds and fetch one safe preview per source"]
+fn live_popular_feeds() -> Result<()> {
+    let mut errors = Vec::new();
+    for source in SOURCES {
+        let result = (|| -> Result<()> {
+            let started = Instant::now();
+            let items = popular(source, "All", Kind::Other, None)?;
+            let elapsed = started.elapsed();
+            let eligible = items.iter().filter(|m| m.installable()).count();
+            let covered = items.iter().filter(|m| !m.preview.is_empty()).count();
+            eprintln!(
+                "{source} in {elapsed:?}: {} items, {covered} covers, {eligible} direct installs",
+                items.len()
+            );
+            assert!(!items.is_empty());
+            assert!(
+                items
+                    .iter()
+                    .all(|m| valid_model_url(source, &m.url) && m.source == source)
+            );
+            assert!(items.iter().any(|m| m.likes > 0 || m.downloads > 0));
+            assert_eq!(eligible == 0, super::tensor::supports(source));
+            let first = items
+                .iter()
+                .find(|m| !m.preview.is_empty())
+                .context("No safe previews.")?;
+            let image = preview(first)?;
+            eprintln!("{source} cover {} bytes", image.len());
+            Ok(())
+        })();
+        if let Err(e) = result {
+            errors.push(format!("{source} {e:#}"));
+        }
+    }
+    anyhow::ensure!(errors.is_empty(), "{errors:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Read exact public Tensor version metadata without requesting weights"]
+fn live_tensor_details() -> Result<()> {
+    for (source, version, kind, bytes) in [
+        (
+            "Tensor.Art",
+            "1015578945501842388",
+            Kind::Checkpoint,
+            13_141_730_784,
+        ),
+        ("TensorHub", "957758437905671742", Kind::Lora, 170_128_256),
+    ] {
+        let model = Model {
+            url: format!("https://{}/models/{version}", super::tensor::host(source)?),
+            source: source.to_owned(),
+            kind,
+            ..Model::default()
+        };
+        let hashes = super::tensor::details(&model, bytes)?;
+        assert!(hashes.iter().all(|h| h.len() == 64));
+        eprintln!(
+            "{source} confirmed {} verified files of {bytes} bytes",
+            hashes.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_links_keep_provider_identity_and_discard_credentials() {
+    let tensor = "https://tensor.art/models/1234";
+    let civitai = "https://civitai.red/models/42?modelVersionId=57";
+    assert!(valid_model_url("Tensor.Art", tensor));
+    assert!(valid_model_url("Civitai.red", civitai));
+    for (source, value) in [
+        ("Civitai", civitai),
+        ("TensorHub", tensor),
+        ("Tensor.Art", "https://tensor.art/models/13?token=secret"),
+        ("Tensor.Art", "https://tensor.art@someone.invalid/models/13"),
+        ("Civitai", "http://civitai.com/models/13"),
+        ("Civitai", "https://civitai.com/other/../models/13"),
+        (
+            "Civitai",
+            "https://civitai.com/models/13?modelVersionId=12&token=secret",
+        ),
+        ("TensorHub", "https://tensorhub.art/models/anything"),
+        ("Civitai.red", "https://civitai.red/models/12#other"),
+        ("Local", "https://civitai.com/models/12"),
+    ] {
+        assert!(!valid_model_url(source, value));
+    }
+    let cover = "https://image.tensorartassets.com/model_showcase/1/test.png";
+    assert!(valid_preview_url("TensorHub", cover));
+    assert!(!valid_preview_url("Civitai", cover));
+    assert!(!valid_preview_url(
+        "Tensor.Art",
+        &format!("{cover}?signed=secret")
+    ));
+    assert!(!valid_preview_url(
+        "Tensor.Art",
+        "https://image.tensorartassets.com/avatar/1/test.jpg"
+    ));
+    assert!(!valid_preview_url(
+        "Tensor.Art",
+        "https://image.tensorartassets.com/model_showcase/1/test.mp4"
+    ));
+}
+
+#[test]
+fn popular_cards_keep_provider_order_and_prefer_a_usable_version() {
+    let mut old = fixture(&weights("lora_unet.foo"));
+    let mut first = old.clone();
+    first.url = "https://civitai.com/models/9?modelVersionId=63".into();
+    first.download.clear();
+    first.preview = "https://image.civitai.com/cards/1.jpeg".into();
+    let mut third = old.clone();
+    third.url = "https://civitai.com/models/42?modelVersionId=32".into();
+    let mut optimal = old.clone();
+    optimal.preview = "https://image.civitai.com/cards/2.jpeg".into();
+    old.url = "https://civitai.com/models/9?modelVersionId=11".into();
+    let cards = network::representatives(vec![first, old, optimal.clone(), third.clone()]);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].url, optimal.url);
+    assert_eq!(cards[1].url, third.url);
+}
+
+#[test]
+fn attachment_checks_file_size_type_and_digest_before_linking() -> Result<()> {
+    let dir = tempdir()?;
+    let data = weights("lora_unet.matched");
+    let path = dir.path().join("chosen.safetensors");
+    fs::write(&path, &data)?;
+    let mut listing = fixture(&data);
+    let attached = attach_file(&listing, &path)?;
+    assert_eq!(attached.path, Some(path.canonicalize()?));
+    assert_eq!(attached.id(), listing.id());
+    assert!(attached.modified_ms.is_some());
+    assert_eq!(listing.path, None);
+    let mut entries = scan(&path)?;
+    merge(&mut entries, vec![listing.clone()]);
+    merge(&mut entries, vec![attached.clone()]);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id(), listing.id());
+    assert_eq!(entries[0].path, attached.path);
+    listing.kind = Kind::Checkpoint;
+    assert!(attach_file(&listing, &path).is_err());
+    listing.kind = Kind::Lora;
+    listing.bytes += 1;
+    assert!(attach_file(&listing, &path).is_err());
+    listing.bytes -= 1;
+    listing.sha256 = "0".repeat(64);
+    assert!(attach_file(&listing, &path).is_err());
+    listing.sha256.clear();
+    assert!(attach_file(&listing, &path).is_err());
+    assert_eq!(fs::read(path)?, data);
+    Ok(())
+}
+
+#[test]
+fn tensor_listing_preserves_verified_attachment_and_existing_attribution() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("existing.safetensors");
+    let bytes = weights("lora_unet.matched");
+    fs::write(&file, &bytes)?;
+    let original = fixture(&bytes);
+    let mut listing = Model {
+        source: "TensorHub".into(),
+        url: "https://tensorhub.art/models/234".into(),
+        kind: Kind::Lora,
+        ..Default::default()
+    };
+    let mut all = scan(&file)?;
+    merge(&mut all, vec![original.clone(), listing.clone()]);
+    assert_eq!(all.len(), 3);
+    let mut attached = attach_file(&original, &file)?;
+    attached.source = listing.source.clone();
+    attached.url = listing.url.clone();
+    attached.download.clear();
+    merge(&mut all, vec![attached.clone()]);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id(), listing.url);
+    assert_eq!(all[0].alternates[0].url, original.url);
+    listing.likes = 23;
+    merge(&mut all, vec![listing.clone(), original.clone()]);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].path, attached.path);
+    assert_eq!(all[0].modified_ms, attached.modified_ms);
+    assert_eq!(all[0].bytes, original.bytes);
+    assert_eq!(all[0].sha256, original.sha256);
+    assert_eq!(all[0].likes, 23);
+    assert_eq!(all[0].alternates.len(), 1);
+    listing.kind = Kind::Checkpoint;
+    merge(&mut all, vec![listing]);
+    assert_eq!(all[0].kind, Kind::Lora);
+    fs::write(&file, weights("model.diffusion_model.much_longer_name"))?;
+    merge(&mut all, scan(&file)?);
+    assert_eq!(all.len(), 2);
+    assert!(all[0].path.is_none());
+    assert!(all[0].sha256.is_empty());
+    assert_eq!(all[1].kind, Kind::Checkpoint);
+    assert_eq!(all[1].source, "Local");
+    Ok(())
+}
+
+#[test]
+fn explicit_source_uses_exact_alternate_permissions_and_refreshes_by_url() -> Result<()> {
+    let main = fixture(&weights("lora_unet.foo"));
+    let mut red = main.clone();
+    red.source = "Civitai.red".into();
+    red.creator = "Red creator".into();
+    red.tags = vec!["Style".into()];
+    red.triggers = vec!["fire".into()];
+    red.url = "https://civitai.red/models/91?modelVersionId=425".into();
+    red.preview = "https://image.civitai.red/cards/425.jpeg".into();
+    red.download = "https://civitai.red/api/download/models/425".into();
+    red.likes = 25;
+    red.downloads = 107;
+    red.bytes += 1;
+    let mut all = vec![main.clone()];
+    merge(&mut all, vec![red.clone()]);
+    let view = all[0].for_source("Civitai.red");
+    assert!(view.installable());
+    assert_eq!(view.id(), all[0].id());
+    assert_eq!(view.creator, red.creator);
+    assert_eq!(view.tags, red.tags);
+    assert_eq!(view.triggers, red.triggers);
+    assert_eq!(view.preview, red.preview);
+    assert_eq!(view.download, red.download);
+    assert_eq!(
+        (view.bytes, view.likes, view.downloads),
+        (red.bytes, 25, 107)
+    );
+    assert_eq!(view.for_source("Civitai").download, main.download);
+    assert_eq!(view.alternates[0].url, main.url);
+    assert_eq!(
+        network::download_url(&view)?.host_str(),
+        Some("civitai.red")
+    );
+    let mut saved = serde_json::to_value(&all[0])?;
+    saved["alternates"][0] = json!({"source":"Civitai.red","url":red.url,"version":"old"});
+    let legacy: Model = serde_json::from_value(saved)?;
+    let old = legacy.for_source("Civitai.red");
+    assert!(!old.installable() && old.preview.is_empty() && old.download.is_empty());
+    red.download.clear();
+    red.license = "Unavailable".into();
+    red.likes = 120;
+    red.tags = vec!["Ink".into()];
+    merge(&mut all, vec![red.clone()]);
+    assert_eq!(all[0].alternates.len(), 1);
+    let updated = all[0].for_source("Civitai.red");
+    assert!(!updated.installable());
+    assert_eq!(updated.likes, 120);
+    assert_eq!(updated.tags, red.tags);
+    assert_eq!(updated.license, red.license);
+    assert!(all[0].installable());
+    red.download = main.download.clone();
+    merge(&mut all, vec![red]);
+    assert!(!all[0].for_source("Civitai.red").installable());
+    let mut installed = view;
+    installed.path = Some("verified.safetensors".into());
+    installed.modified_ms = Some(45);
+    merge(&mut all, vec![installed.clone()]);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].source, "Civitai.red");
+    let switched = all[0].for_source("Civitai");
+    assert_eq!(switched.path, installed.path);
+    assert_eq!(switched.bytes, installed.bytes);
+    assert_eq!(switched.modified_ms, installed.modified_ms);
+    assert!(!switched.installable());
+    Ok(())
+}
+
+#[test]
+fn combined_search_encodes_provider_terms_and_bounds_remote_fanout() -> Result<()> {
+    let terms = Refinements {
+        creator: "Ace & Co".into(),
+        tags: vec!["line art".into(), "ink".into()],
+        any: false,
+    };
+    assert_eq!(terms.seeds("fox"), ["line art"]);
+    let url = network::catalog_url(
+        "Civitai.red",
+        "fox",
+        "SD 1.5",
+        Kind::Lora,
+        false,
+        (&terms.creator, terms.seeds("fox")[0]),
+    )?;
+    assert_eq!(url.host_str(), Some("civitai.red"));
+    let p: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    for (name, value) in [
+        ("query", "fox"),
+        ("username", "Ace & Co"),
+        ("tag", "line art"),
+        ("baseModels", "SD 1.5"),
+        ("types", "LORA"),
+        ("nsfw", "false"),
+    ] {
+        assert_eq!(p[name], value);
+    }
+    let mut any = Refinements { any: true, ..terms };
+    assert_eq!(any.seeds(""), ["line art", "ink"]);
+    assert_eq!(any.seeds("#ink"), [""]);
+    any.tags.extend(["3".into(), "4".into(), "5".into()]);
+    assert_eq!(any.seeds(""), [""]);
+    let url = network::catalog_url(
+        "Civitai",
+        "@other",
+        "All",
+        Kind::Other,
+        false,
+        (&any.creator, "night"),
+    )?;
+    assert_eq!(
+        url.query_pairs()
+            .filter(|(k, _)| k == "username")
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>(),
+        ["other"]
+    );
+    Ok(())
+}
+
+#[test]
+fn catalog_chips_use_explicit_metadata_without_exposing_training_tags() -> Result<()> {
+    let mut header = serde_json::to_vec(&json!({
+        "__metadata__":{
+            "modelspec.author":"  Atelier  ",
+            "modelspec.tags":"[\"Ink\", \" ink \", \"夜\", \"\"]",
+            "modelspec.trigger_phrase":"alpha, beta; alpha",
+            "ss_tag_frequency":"{\"private\":{\"caption\":20}}"
+        },
+        "lora_unet.foo":{"dtype":"F32","data_offsets":[0,4],"shape":[1]}
+    }))?;
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend(1_f32.to_le_bytes());
+    let dir = tempdir()?;
+    let path = dir.path().join("foo.safetensors");
+    fs::write(&path, bytes)?;
+    let item = &scan(&path)?[0];
+    assert_eq!(item.creator, "Atelier");
+    assert_eq!(item.tags, ["Ink", "夜"]);
+    assert_eq!(item.triggers, ["alpha", "beta"]);
+    assert!(item.matches("#ink") && item.matches("@atelier"));
+    assert!(!item.matches("caption"));
     Ok(())
 }

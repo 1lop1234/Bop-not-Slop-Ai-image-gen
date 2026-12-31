@@ -1,42 +1,56 @@
 --- a/src/api/mod.rs
 +++ b/src/api/mod.rs
-@@ -1621,4 +1621,5 @@
+@@ -1621,4 +1621,6 @@
          crate::pipelines::sd_train::trainer::train_style_lora_sd(
              crate::pipelines::sd_train::trainer::SdStyleTrainRequest {
++                studio: false,
 +                caption_files: false, // Keep the upstream API on shared conditioning.
                  model,
                  device,
 --- a/src/cli/style.rs
 +++ b/src/cli/style.rs
-@@ -53,4 +53,7 @@
+@@ -53,4 +53,10 @@
  #[derive(ClapArgs, Debug)]
  pub struct TrainArgs {
 +    /// Bop Not Slop: read optional per-image conditioning text from adjacent .txt files.
 +    #[arg(long)]
 +    pub bop_captions: bool,
++    /// BNO v2: enable training cache, checkpoint state and opt-in image controls.
++    #[arg(long)]
++    pub bop_studio: bool,
      /// Folder of style images to train on (3+ recommended; jpg/png).
      #[arg(help_heading = "Training", long, value_name = "DIR")]
-@@ -294,4 +297,5 @@
+@@ -294,4 +300,6 @@
              use crate::pipelines::sd_train::trainer;
              trainer::train_style_lora_sd(trainer::SdStyleTrainRequest {
++                studio: args.bop_studio,
 +                caption_files: args.bop_captions,
                  model: "sd15".to_string(),
                  device,
-@@ -315,4 +319,5 @@
+@@ -315,4 +323,6 @@
              use crate::pipelines::sd_train::trainer;
              trainer::train_style_lora_sd(trainer::SdStyleTrainRequest {
++                studio: args.bop_studio,
 +                caption_files: args.bop_captions,
                  model: "sd21".to_string(),
                  device,
-@@ -336,4 +341,5 @@
+@@ -336,4 +346,6 @@
              use crate::pipelines::sd_train::trainer;
              trainer::train_style_lora_sd(trainer::SdStyleTrainRequest {
++                studio: args.bop_studio,
 +                caption_files: args.bop_captions,
                  model: "sdxl".to_string(),
                  device,
 --- a/src/pipelines/sd_core.rs
 +++ b/src/pipelines/sd_core.rs
-@@ -263,5 +263,11 @@
+@@ -175,4 +175,6 @@
+ /// candle objects rather than going through accessor methods.
+ pub struct SdCore {
++    // Exact encoder assets used for BNO cache invalidation.
++    pub(crate) training_sources: Vec<std::path::PathBuf>,
+     pub variant: SdVariant,
+     pub cfg: StableDiffusionConfig,
+@@ -263,5 +265,11 @@
      /// Task-specific load (identity encoder, refiner, etc.) happens
      /// on the wrapping pipeline that owns the `Arc<SdCore>`.
 -    pub async fn load(mut req: SdLoadRequest) -> Result<Self> {
@@ -49,23 +63,64 @@
 +    pub(crate) async fn load_components(mut req: SdLoadRequest, encoders_only: bool) -> Result<Self> {
          // Load-path profiler (Phase 1 of the 2.4 perf pass). Env-gated (dormant otherwise):
          // `PLAKAT_PROFILE_LOAD=1` prints per-phase deltas to stderr, so we can see whether the
-@@ -504,4 +510,5 @@
+@@ -348,5 +356,6 @@
+         // alongside a parser extension (stretch goal this phase,
+         // otherwise phase 1 of v0.31).
+-        let dtype = if matches!(req.device, Device::Cpu) {
++        let dtype = if matches!(req.device, Device::Cpu)
++            || (encoders_only && std::env::var("BNO_FP32").as_deref() == Ok("1")) {
+             DType::F32
+         } else {
+@@ -409,5 +418,5 @@
+         // VAE is fine, so it's left untouched there. SD 1.5 / 2.1 VAEs
+         // tolerate F16, so only SDXL is redirected.
+-        let use_fp16_vae_fix = variant.is_xl() && !matches!(req.device, Device::Cpu);
++        let use_fp16_vae_fix = variant.is_xl() && dtype == DType::F16;
+         let vae_path = if use_fp16_vae_fix {
+             const VAE_FIX_REPO: &str = "madebyollin/sdxl-vae-fp16-fix";
+@@ -429,4 +438,7 @@
+             .await?
+         };
++        let mut training_sources = vec![vae_path.clone(), tokenizer_l_path.clone(), text_enc_l_path.clone()];
++        training_sources.extend(tokenizer_g_path.iter().cloned());
++        training_sources.extend(text_enc_g_path.iter().cloned());
+         dl.finish_with_message("✓ base weights ready");
+         prof.mark("download-resolve");
+@@ -504,4 +516,5 @@
          let unet_in_channels = if is_inpaint { 9 } else { 4 };
          let unet = match variant {
 +            _ if encoders_only => SdUNet::EncodersOnly,
              // v2.6: SD 1.5 defaults to plakat's OWN SDPA-accelerated UNet (`sd_train::unet`),
              // verified output-equivalent to candle's (sd15.unet.out corr 1.00000). `PLAKAT_CANDLE_UNET=1`
+@@ -823,4 +836,5 @@
+         prof.mark("text-enc+rest");
+         Ok(Self {
++            training_sources,
+             variant,
+             cfg,
 --- a/src/pipelines/sd_train/trainer.rs
 +++ b/src/pipelines/sd_train/trainer.rs
-@@ -88,4 +88,5 @@
+@@ -7,5 +7,5 @@
+ use anyhow::{Context, Result, anyhow};
+ use candle_core::{DType, Device, Tensor, Var};
+-use candle_nn::optim::{AdamW, Optimizer, ParamsAdamW};
++use super::studio;
+ use candle_nn::VarBuilder;
+ use std::collections::HashMap;
+@@ -88,4 +88,6 @@
  /// Inputs for [`train_style_lora_sd`].
  pub struct SdStyleTrainRequest {
++    pub studio: bool,
 +    pub caption_files: bool,
      pub model: String,
      pub device: Device,
-@@ -162,4 +163,31 @@
- const RESUME_WARMUP_STEPS: usize = 50;
+@@ -157,8 +159,30 @@
+ }
 
+-/// Steps over which the learning rate ramps back to full after a `--resume`. Softens the
+-/// loss spike from candle's AdamW restarting with cold (zeroed) moment estimates — see the
+-/// resume block in the training loops.
+-const RESUME_WARMUP_STEPS: usize = 50;
 +// Bop Not Slop: encode each distinct staged prompt once. Cloning Candle
 +// tensors shares the storage across images. Phase B follows this same order.
 +fn encode_conditions<T: Clone>(
@@ -92,91 +147,264 @@
 +    tracing::info!("Encoded {} distinct training prompts", cache.len());
 +    Ok(conditions)
 +}
-+
+
  /// Train a style LoRA on the SD UNet attention; write a kohya safetensors.
- pub async fn train_style_lora_sd(req: SdStyleTrainRequest) -> Result<()> {
-@@ -175,5 +203,6 @@
+@@ -175,5 +199,6 @@
      let tag = if is_sd21 { "sd21-style-train" } else { "sd-style-train" };
      let device = req.device.clone();
 -    let dtype = DType::BF16; // training base dtype; LoRA Vars stay F32
 +    // Bop Not Slop: Candle 0.10.2 CPU matmul does not accept BF16.
-+    let dtype = if device.is_cpu() { DType::F32 } else { DType::BF16 };
++    let dtype = studio::precision(req.studio, &device);
 
      // --- Phase A: load SD, encode images + trigger, capture cfg + repo, drop.
-@@ -184,5 +213,5 @@
+@@ -183,6 +208,6 @@
+         req.trigger
      );
-     let (latents, text_emb, class_data, base_repo) = {
+-    let (latents, text_emb, class_data, base_repo) = {
 -        let core = SdCore::load(SdLoadRequest {
++    let (latents, text_emb, class_data, base_repo, data) = {
 +        let core = SdCore::load_components(SdLoadRequest {
              model: req.model.clone(),
              device: device.clone(),
-@@ -191,5 +220,5 @@
+@@ -191,7 +216,8 @@
              embeddings: Vec::new(),
              vae_cache: None,
 -        })
 +        }, true)
          .await?;
          let scale = core.variant.vae_scale();
-@@ -222,5 +251,5 @@
++        let data = studio::Data::new(&req, dtype, &core.training_sources)?;
+         let encode_text = |p: &str| -> Result<Tensor> {
+             // encode_with_attention's simple path keeps the encoder dtype (F16).
+@@ -210,17 +236,17 @@
+             let mut v = Vec::with_capacity(imgs.len());
+             for img in imgs {
+-                let px = crate::imaging::preprocess::sd_image_tensor(
+-                    img.as_path(),
+-                    req.size,
+-                    req.size,
+-                    &device,
+-                    core.dtype,
+-                )?;
+-                let z = core.vae.encode(&px)?.sample()?;
+-                v.push((z * scale)?.to_dtype(dtype)?);
++                v.push(data.latent(img, |width, height| {
++                    let px = crate::imaging::preprocess::sd_image_tensor(
++                        img, width, height, &device, core.dtype,
++                    )?;
++                    let z = core.vae.encode(&px)?.sample()?;
++                    Ok((z * scale)?.to_dtype(dtype)?)
++                })?);
+             }
              Ok(v)
          };
 -        let text_emb = encode_text(&req.trigger)?;
-+        let text_emb = encode_conditions(&req, &encode_text)?;
++        let text_emb = encode_conditions(&req, |text| {
++            Ok(data.condition(text, || Ok(vec![encode_text(text)?]))?.remove(0))
++        })?;
          let latents = encode_imgs(&req.images)?;
          // DreamBooth prior preservation (optional): encode the class set too.
-@@ -299,5 +328,5 @@
+@@ -238,5 +264,5 @@
+             crate::hf::resolve_alias(&req.model).to_string()
+         };
+-        (latents, text_emb, class_data, base_repo)
++        (latents, text_emb, class_data, base_repo, data)
+     };
+
+@@ -262,5 +288,5 @@
+         .flat_map(|(_, a, b)| [a.clone(), b.clone()])
+         .collect();
+-    let mut opt = AdamW::new(vars.clone(), ParamsAdamW { lr: req.lr, ..Default::default() })?;
++    let mut opt = studio::Optimizer::new(&vars, req.lr, data.key(&paths[0])?)?;
+
+     // --- Phase C: DDPM-epsilon loop. x_t = √ᾱ·x0 + √(1-ᾱ)·ε; predict ε.
+@@ -269,18 +295,6 @@
+     let start_step =
+         resume_start_step(&req.resume_from, &adapters, &device, req.steps, tag)?;
+-    // On `--resume` only the LoRA weights are reloaded; candle's AdamW doesn't expose its
+-    // moment/step state to persist, so the optimizer restarts COLD. Applying full-LR,
+-    // cold-moment updates to already-trained weights spikes the loss. Warm the LR up over
+-    // the first steps after a resume to soften that (the honest "at minimum" mitigation —
+-    // true state persistence would need a vendored optimizer).
+-    let resuming = start_step > 0;
+-    if resuming {
+-        tracing::warn!(
+-            "sd-style-train: resuming at step {start_step} — AdamW optimizer state restarts \
+-             cold (candle can't persist it); LR-warming the first {RESUME_WARMUP_STEPS} steps \
+-             to {:.2e} to avoid a loss spike.",
+-            req.lr
+-        );
+-    }
++    opt.restore(req.resume_from.as_deref(), start_step)?;
++    let masks = data.masks(&req.images)?;
+     let mut progress = crate::pipelines::train_progress::TrainProgress::new(
+         req.steps,
+@@ -289,19 +303,13 @@
+     );
+     for step in start_step..req.steps {
+-        // Resume LR warm-up: linear ramp 1/N → full over the first RESUME_WARMUP_STEPS.
+-        if resuming && (step - start_step) <= RESUME_WARMUP_STEPS {
+-            let into = (step - start_step + 1).min(RESUME_WARMUP_STEPS);
+-            opt.set_learning_rate(req.lr * into as f64 / RESUME_WARMUP_STEPS as f64);
+-        }
+         let x0 = &latents[step % n];
+-        let noise = Tensor::randn(0f32, 1f32, x0.dims(), &device)?.to_dtype(dtype)?;
+-        let t = (Tensor::rand(0f32, 1f32, (1usize,), &device)?.to_vec1::<f32>()?[0] * 999.0) as usize;
++        let (noise, t) = opt.draw(x0, step)?;
          let a = abar[t];
          let x_t = ((x0 * a.sqrt())? + (&noise * (1.0 - a).sqrt())?)?;
 -        let pred = unet.forward(&x_t, t as f64, &text_emb)?;
 +        let pred = unet.forward(&x_t, t as f64, &text_emb[step % n])?;
          // SD 1.5 predicts the noise ε; SD 2.1 predicts the velocity
          // v = √ᾱ·ε − √(1−ᾱ)·x0. The schedule (ᾱ) is shared.
-@@ -349,5 +378,6 @@
+         let target = v_target(&noise, x0, a, is_sd21)?;
+-        let mut loss = (&pred - &target)?.sqr()?.mean_all()?.to_dtype(DType::F32)?;
++        let mut loss = studio::loss(&pred, &target, masks[step % n].as_ref())?;
+         // DreamBooth prior preservation: add the class-image loss (an independent
+         // class sample / timestep) so the subject token doesn't overfit or drag
+@@ -334,4 +342,5 @@
+             let ckpt = checkpoint_path(&req.out, step + 1);
+             save_kohya_lora(&adapters, req.rank, &ckpt)?;
++            opt.save(&ckpt, step + 1)?;
+             tracing::info!("sd-style-train: checkpoint @ step {} → {}", step + 1, ckpt.display());
+         }
+@@ -349,5 +358,6 @@
      use crate::pipelines::sdxl_unet::SdxlAddEmbedConfig;
      let device = req.device.clone();
 -    let dtype = DType::BF16;
 +    // Bop Not Slop: Candle 0.10.2 CPU matmul does not accept BF16.
-+    let dtype = if device.is_cpu() { DType::F32 } else { DType::BF16 };
++    let dtype = studio::precision(req.studio, &device);
 
      tracing::info!(
-@@ -356,6 +386,6 @@
+@@ -356,6 +366,6 @@
          req.trigger
      );
 -    let (latents, hidden, pooled, add_time_ids, class_data, base_repo) = {
 -        let pipe = crate::pipelines::t2i::Pipeline::load(crate::pipelines::t2i::LoadRequest {
-+    let (latents, conditions, add_time_ids, class_data, base_repo) = {
++    let (latents, conditions, add_time_ids, class_data, base_repo, data) = {
 +        let pipe = crate::pipelines::t2i::Pipeline::load_components(crate::pipelines::t2i::LoadRequest {
              model: req.model.clone(),
              device: device.clone(),
-@@ -365,5 +395,5 @@
+@@ -365,5 +375,5 @@
              embeddings: Vec::new(),
              vae_cache: None,
 -        })
 +        }, true)
          .await?;
          let encode_text = |p: &str| -> Result<(Tensor, Tensor)> {
-@@ -392,5 +422,5 @@
+@@ -377,20 +387,25 @@
+         let core = pipe.core();
+         let scale = core.variant.vae_scale();
++        let data = studio::Data::new(&req, dtype, &core.training_sources)?;
+         let encode_imgs = |imgs: &[PathBuf]| -> Result<Vec<Tensor>> {
+             let mut v = Vec::with_capacity(imgs.len());
+             for img in imgs {
+-                let px = crate::imaging::preprocess::sd_image_tensor(
+-                    img.as_path(),
+-                    req.size,
+-                    req.size,
+-                    &device,
+-                    core.dtype,
+-                )?;
+-                let z = core.vae.encode(&px)?.sample()?;
+-                v.push((z * scale)?.to_dtype(dtype)?);
++                v.push(data.latent(img, |width, height| {
++                    let px = crate::imaging::preprocess::sd_image_tensor(
++                        img, width, height, &device, core.dtype,
++                    )?;
++                    let z = core.vae.encode(&px)?.sample()?;
++                    Ok((z * scale)?.to_dtype(dtype)?)
++                })?);
+             }
              Ok(v)
          };
 -        let (hidden, pooled) = encode_text(&req.trigger)?;
-+        let conditions = encode_conditions(&req, &encode_text)?;
++        let conditions = encode_conditions(&req, |text| {
++            let pair = data.condition(text, || {
++                let (h, pooled) = encode_text(text)?;
++                Ok(vec![h, pooled])
++            })?;
++            Ok((pair[0].clone(), pair[1].clone()))
++        })?;
          let latents = encode_imgs(&req.images)?;
          // DreamBooth prior preservation (optional): class set with class_prompt.
-@@ -411,5 +441,5 @@
+@@ -404,6 +419,10 @@
+             Some((encode_imgs(&req.class_images)?, ch, cpooled))
+         };
+-        let add_time_ids =
+-            crate::pipelines::sdxl_unet::build_add_time_ids_base(req.size, req.size, &device, dtype)?;
++        let add_time_ids = latents.iter().map(|z| {
++            let (_, _, h, w) = z.dims4()?;
++            Ok(crate::pipelines::sdxl_unet::build_add_time_ids_base(
++                h as u32 * 8, w as u32 * 8, &device, dtype,
++            )?)
++        }).collect::<Result<Vec<_>>>()?;
+         let base_repo = if req.model.contains('/') {
+             req.model.clone()
+@@ -411,5 +430,5 @@
              crate::hf::resolve_alias(&req.model).to_string()
          };
 -        (latents, hidden, pooled, add_time_ids, class_data, base_repo)
-+        (latents, conditions, add_time_ids, class_data, base_repo)
++        (latents, conditions, add_time_ids, class_data, base_repo, data)
      };
 
-@@ -471,5 +501,6 @@
+@@ -440,5 +459,5 @@
+         .flat_map(|(_, a, b)| [a.clone(), b.clone()])
+         .collect();
+-    let mut opt = AdamW::new(vars.clone(), ParamsAdamW { lr: req.lr, ..Default::default() })?;
++    let mut opt = studio::Optimizer::new(&vars, req.lr, data.key(&paths[0])?)?;
+
+     let abar = alphas_cumprod();
+@@ -446,13 +465,6 @@
+     let start_step =
+         resume_start_step(&req.resume_from, &adapters, &device, req.steps, "sdxl-style-train")?;
+-    // See train_style_lora_sd: warm the LR after a resume so cold AdamW moments don't spike.
+-    let resuming = start_step > 0;
+-    if resuming {
+-        tracing::warn!(
+-            "sdxl-style-train: resuming at step {start_step} — AdamW state restarts cold; \
+-             LR-warming the first {RESUME_WARMUP_STEPS} steps to {:.2e}.",
+-            req.lr
+-        );
+-    }
++    opt.restore(req.resume_from.as_deref(), start_step)?;
++    let masks = data.masks(&req.images)?;
+     let mut progress = crate::pipelines::train_progress::TrainProgress::new(
+         req.steps,
+@@ -461,16 +473,11 @@
+     );
+     for step in start_step..req.steps {
+-        // Resume LR warm-up: linear ramp 1/N → full over the first RESUME_WARMUP_STEPS.
+-        if resuming && (step - start_step) <= RESUME_WARMUP_STEPS {
+-            let into = (step - start_step + 1).min(RESUME_WARMUP_STEPS);
+-            opt.set_learning_rate(req.lr * into as f64 / RESUME_WARMUP_STEPS as f64);
+-        }
+         let x0 = &latents[step % n];
+-        let noise = Tensor::randn(0f32, 1f32, x0.dims(), &device)?.to_dtype(dtype)?;
+-        let t = (Tensor::rand(0f32, 1f32, (1usize,), &device)?.to_vec1::<f32>()?[0] * 999.0) as usize;
++        let (noise, t) = opt.draw(x0, step)?;
          let a = abar[t];
          let x_t = ((x0 * a.sqrt())? + (&noise * (1.0 - a).sqrt())?)?;
 -        let pred = unet.forward_sdxl(&x_t, t as f64, &hidden, &pooled, &add_time_ids)?;
+-        let mut loss = (&pred - &noise)?.sqr()?.mean_all()?.to_dtype(DType::F32)?;
 +        let (hidden, pooled) = &conditions[step % n];
-+        let pred = unet.forward_sdxl(&x_t, t as f64, hidden, pooled, &add_time_ids)?;
-         let mut loss = (&pred - &noise)?.sqr()?.mean_all()?.to_dtype(DType::F32)?;
++        let pred = unet.forward_sdxl(&x_t, t as f64, hidden, pooled, &add_time_ids[step % n])?;
++        let mut loss = studio::loss(&pred, &noise, masks[step % n].as_ref())?;
          // DreamBooth prior preservation (class loss on an independent sample).
+         if let Some((class_lat, class_hidden, class_pooled)) = &class_data {
+@@ -483,5 +490,5 @@
+             let cx_t = ((cx0 * ca.sqrt())? + (&cnoise * (1.0 - ca).sqrt())?)?;
+             let cpred =
+-                unet.forward_sdxl(&cx_t, ct as f64, class_hidden, class_pooled, &add_time_ids)?;
++                unet.forward_sdxl(&cx_t, ct as f64, class_hidden, class_pooled, &add_time_ids[step % n])?;
+             let closs = (&cpred - &cnoise)?.sqr()?.mean_all()?.to_dtype(DType::F32)?;
+             loss = (&loss + (closs * req.prior_weight as f64)?)?;
+@@ -501,4 +508,5 @@
+             let ckpt = checkpoint_path(&req.out, step + 1);
+             save_kohya_lora(&adapters, req.rank, &ckpt)?;
++            opt.save(&ckpt, step + 1)?;
+             tracing::info!("sdxl-style-train: checkpoint @ step {} → {}", step + 1, ckpt.display());
+         }
 --- a/src/pipelines/sdxl_unet.rs
 +++ b/src/pipelines/sdxl_unet.rs
 @@ -858,4 +858,6 @@
@@ -223,3 +451,57 @@
 +            encoders_only,
          )
          .await
+--- a/src/pipelines/sd_train/attention.rs
++++ b/src/pipelines/sd_train/attention.rs
+@@ -257,9 +257,12 @@
+         // on this path. Escape hatch PLAKAT_NO_SDPA=1.
+         let head_dim = query.dim(candle_core::D::Minus1)?;
+-        let sdpa_ok = !self.use_flash_attn
++        // Candle 0.10.2 SDPA and softmax_last_dim are forward-only.
++        // Preserve gradients to the trainable Q, K and V projections.
++        let tracked = query.track_op() || key.track_op() || value.track_op();
++        let sdpa_ok = !tracked && !self.use_flash_attn
+             && (query.device().is_metal() || query.device().is_cuda())
+             && std::env::var("PLAKAT_NO_SDPA").is_err()
+             && [32, 64, 72, 80, 96, 128, 256, 512].contains(&head_dim);
+-        let xs = if self.use_flash_attn {
++        let xs = if self.use_flash_attn && !tracked {
+             let init_dtype = query.dtype();
+             let q = query
+@@ -292,5 +295,9 @@
+             let xs = {
+                 let _enter = self.span_softmax.enter();
+-                nn::ops::softmax_last_dim(&xs)?
++                if tracked {
++                    nn::ops::softmax(&xs, D::Minus1)?
++                } else {
++                    nn::ops::softmax_last_dim(&xs)?
++                }
+             };
+             xs.matmul(&value)?.to_dtype(in_dtype)?
+@@ -434,7 +441,16 @@
+     fn forward(&self, xs: &Tensor, context: Option<&Tensor>) -> Result<Tensor> {
+         let _enter = self.span.enter();
+-        let xs = (self.attn1.forward(&self.norm1.forward(xs)?, None)? + xs)?;
+-        let xs = (self.attn2.forward(&self.norm2.forward(&xs)?, context)? + xs)?;
+-        self.ff.forward(&self.norm3.forward(&xs)?)? + xs
++        // Fused LayerNorm also skips differentiation. Use Candle's
++        // differentiable reference implementation for trainable activations.
++        let norm = |n: &nn::LayerNorm, x: &Tensor| {
++            if x.track_op() && let Some(bias) = n.bias() {
++                nn::ops::layer_norm_slow(x, n.weight(), bias, 1e-5)
++            } else {
++                n.forward(x)
++            }
++        };
++        let xs = (self.attn1.forward(&norm(&self.norm1, xs)?, None)? + xs)?;
++        let xs = (self.attn2.forward(&norm(&self.norm2, &xs)?, context)? + xs)?;
++        self.ff.forward(&norm(&self.norm3, &xs)?)? + xs
+     }
+ }
+--- a/src/pipelines/sd_train/mod.rs
++++ b/src/pipelines/sd_train/mod.rs
+@@ -13,2 +13,3 @@
+
+ pub mod trainer;
++mod studio;

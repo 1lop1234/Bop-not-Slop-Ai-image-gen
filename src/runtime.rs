@@ -39,13 +39,15 @@ pub fn atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Task {
     Generate(Box<Generation>, Option<u64>),
-    Train(Training),
+    Train(Box<Training>),
     Download(Box<Model>),
     AutoRenderer,
     AutoTrainer,
     Renderer(String),
     Trainer(bool),
     TrainingBase,
+    Tagger,
+    Vision,
     Weight(String),
 }
 
@@ -65,9 +67,11 @@ impl Task {
             Self::Download(m) => format!("Install  /  {}", m.name),
             Self::Weight(name) => format!("Get  /  {name}"),
             Self::AutoRenderer => "First setup  /  Renderer".into(),
-            Self::AutoTrainer => "First setup  /  LoRA trainer".into(),
+            Self::AutoTrainer => "Setup  /  LoRA trainer".into(),
             Self::Renderer(name) => format!("Set up  /  {name}"),
             Self::TrainingBase => "Download SD 1.5 training base".into(),
+            Self::Vision => "Install  /  SmolVLM".into(),
+            Self::Tagger => "Install  /  Local captioner".into(),
             Self::Trainer(cuda) => format!("Set up  /  Plakat{}", if *cuda { " CUDA" } else { "" }),
         }
     }
@@ -125,8 +129,34 @@ pub struct Completion {
     pub models: Vec<Model>,
 }
 pub enum Event {
-    Progress(u64, u64),
+    Progress(u64, u64, Option<Duration>),
     Finished(Result<Completion>, u64),
+}
+
+/// Start the clock at the first completed step. Loading weights and resuming
+/// an earlier checkpoint should not be counted as optimizer work.
+#[derive(Default)]
+struct StepClock {
+    first: Option<(u64, u64, Instant)>,
+}
+
+impl StepClock {
+    fn remaining(&mut self, done: u64, total: u64, now: Instant) -> Option<Duration> {
+        if done == 0 || done >= total {
+            self.first = None;
+            return None;
+        }
+        let (start, goal, at) = *self.first.get_or_insert((done, total, now));
+        if goal != total || done < start {
+            self.first = Some((done, total, now));
+            return None;
+        }
+        if done == start {
+            return None;
+        }
+        let per_step = now.duration_since(at).as_secs_f64() / (done - start) as f64;
+        Duration::try_from_secs_f64(per_step * (total - done) as f64).ok()
+    }
 }
 
 pub struct Active {
@@ -134,6 +164,7 @@ pub struct Active {
     pub rx: mpsc::Receiver<Event>,
     pub cancel: Arc<AtomicBool>,
     pub progress: (u64, u64),
+    pub remaining: Option<Duration>,
     pub start: Instant,
 }
 
@@ -159,12 +190,15 @@ impl Active {
         let start = Instant::now();
         thread::spawn(move || {
             let mut last = None;
+            let mut clock = matches!(task, Task::Train(_)).then(StepClock::default);
             let report = |done, total| {
                 if done == total
                     || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(75))
                 {
-                    let _ = tx.send(Event::Progress(done, total));
-                    last = Some(Instant::now());
+                    let now = Instant::now();
+                    let remaining = clock.as_mut().and_then(|c| c.remaining(done, total, now));
+                    let _ = tx.send(Event::Progress(done, total, remaining));
+                    last = Some(now);
                     wake();
                 }
             };
@@ -177,9 +211,22 @@ impl Active {
             rx,
             cancel,
             progress: (0, 0),
+            remaining: None,
             start,
         }
     }
+}
+
+/// Generate a saved image or a temporary preview through the same validated path.
+pub fn render(
+    g: &Generation,
+    renderer: &Path,
+    engines: &Path,
+    output: &Path,
+    cancel: &AtomicBool,
+    report: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    generation::render(g, renderer, engines, output, cancel, report)
 }
 
 fn execute(
@@ -211,6 +258,8 @@ fn execute(
         Task::Weight(name) => {
             let starter = generation::starter_weights()
                 .into_iter()
+                .chain(generation::lcm_weights())
+                .chain([generation::esrgan_weight(), generation::canny_weight()])
                 .find(|w| w.name == name)
                 .context("Unknown weight preset")?;
             let path = generation::install_weight(&starter, &models, cancel, report)?;
@@ -235,6 +284,8 @@ fn execute(
                 .context("Unknown engine")?;
             generation::install_engine(&engine, &engines, cancel, report)?
         }
+        Task::Tagger => crate::tagger::install(root, cancel, report)?,
+        Task::Vision => crate::vision::install(root, cancel, report)?,
         Task::TrainingBase => {
             training::cache::install(&root.join("training-base"), cancel, report)?
         }
@@ -247,17 +298,11 @@ fn execute(
         }
         Task::Generate(g, _) => {
             let path = runs.join(format!("{id}.png"));
-            let mut prepared = g.prepare(&workers.renderer, &path)?;
-            run(
-                &mut prepared.command,
-                cancel,
-                generation::progress,
-                &mut report,
-            )?;
-            prepared.finish()?;
+            render(&g, &workers.renderer, &engines, &path, cancel, &mut report)?;
             path
         }
         Task::Train(t) => {
+            generation::persistent::release();
             let dir = runs.join(id.to_string());
             fs::create_dir_all(&dir)?;
             let mut prepared = training::prepare_cancelable(&t, &workers.trainer, &dir, cancel)?;
@@ -403,6 +448,19 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn training_estimates_skip_startup_and_previously_completed_steps() {
+        let mut clock = StepClock::default();
+        let at = Instant::now();
+        assert_eq!(clock.remaining(0, 70, at), None);
+        assert_eq!(clock.remaining(51, 70, at + Duration::from_secs(60)), None);
+        assert_eq!(
+            clock.remaining(53, 70, at + Duration::from_secs(66)),
+            Some(Duration::from_secs(51))
+        );
+        assert_eq!(clock.remaining(54, 80, at + Duration::from_secs(69)), None);
+        assert_eq!(clock.remaining(80, 80, at + Duration::from_secs(120)), None);
+    }
     #[test]
     fn recovery_is_explicit() {
         let mut jobs = vec![Job::new(Task::Trainer(false), &[])];

@@ -360,6 +360,89 @@ pub fn starter_weights() -> Vec<Starter> {
     .collect()
 }
 
+/// Both official repositories call the download pytorch_lora_weights.safetensors.
+/// Use distinct disk names to prevent family collisions or accidental replacement.
+pub fn lcm_weights() -> [Starter; 2] {
+    [
+        (
+            "LCM · SD 1.5",
+            "latent-consistency/lcm-lora-sdv1-5",
+            "cf2fced511dbe7e26c8d1d397e728fbab875db4b",
+            Package {
+                name: "lcm-lora-sdv1-5.safetensors",
+                size: 134_621_556,
+                sha256: "8f90d840e075ff588a58e22c6586e2ae9a6f7922996ee6649a7f01072333afe4",
+            },
+        ),
+        (
+            "LCM · SDXL",
+            "latent-consistency/lcm-lora-sdxl",
+            "a18548dd4956b174ec5b0d78d340c8dae0a129cd",
+            Package {
+                name: "lcm-lora-sdxl.safetensors",
+                size: 393_855_224,
+                sha256: "a764e6859b6e04047cd761c08ff0cee96413a8e004c9f07707530cd776b19141",
+            },
+        ),
+    ]
+    .map(|(name, repository, revision, file)| Starter {
+        name: name.into(),
+        bytes: file.size,
+        license: "OpenRAIL++".into(),
+        source: format!("https://huggingface.co/{repository}/tree/{revision}"),
+        repository,
+        revision,
+        file,
+    })
+}
+
+pub fn lcm_weight(family: &str) -> Option<Starter> {
+    let index = match family {
+        "SD 1.5" => 0,
+        "SDXL 1.0" | "SDXL" => 1,
+        _ => return None,
+    };
+    lcm_weights().into_iter().nth(index)
+}
+
+pub fn esrgan_weight() -> Starter {
+    let repository = "Comfy-Org/Real-ESRGAN";
+    let revision = "5fd49b7b278836f48af63ecd314d0f98ab336105";
+    let file = Package {
+        name: "RealESRGAN_x4plus.safetensors",
+        size: 66_857_836,
+        sha256: "37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb",
+    };
+    Starter {
+        name: "RealESRGAN · 4×".into(),
+        bytes: file.size,
+        license: "BSD-3-Clause".into(),
+        source: format!("https://huggingface.co/{repository}/tree/{revision}"),
+        repository,
+        revision,
+        file,
+    }
+}
+
+pub fn canny_weight() -> Starter {
+    let repository = "comfyanonymous/ControlNet-v1-1_fp16_safetensors";
+    let revision = "ab830a51c5c573a5b85bfdbaa3ae0ab7e1baf5f7";
+    let file = Package {
+        name: "control_v11p_sd15_canny_fp16.safetensors",
+        size: 722_601_100,
+        sha256: "8932b66e15aae835b3490dbf989f56c253104cee08a88bf21283762f557c9f10",
+    };
+    Starter {
+        name: "Canny · SD 1.5".into(),
+        bytes: file.size,
+        license: "Source & terms".into(),
+        source: format!("https://huggingface.co/{repository}/tree/{revision}"),
+        repository,
+        revision,
+        file,
+    }
+}
+
 pub fn install_weight(
     starter: &Starter,
     root: &Path,
@@ -386,9 +469,14 @@ pub fn install_weight(
         .context("An existing file has different contents. Choose a different folder.")?;
         return Ok(path);
     }
+    let remote = if starter.repository.starts_with("latent-consistency/") {
+        "pytorch_lora_weights.safetensors"
+    } else {
+        file.name
+    };
     let url = format!(
         "https://huggingface.co/{}/resolve/{}/{}",
-        starter.repository, starter.revision, file.name
+        starter.repository, starter.revision, remote
     );
     let response = http()?
         .get(url)

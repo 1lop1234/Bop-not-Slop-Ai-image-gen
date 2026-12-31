@@ -37,6 +37,43 @@ fn family_hint(name: &str) -> Option<&'static str> {
 /// Bound header allocation independently of the weight file size. Safetensors'
 /// Metadata deserializer validates contiguous offsets, dtype widths and shapes.
 pub(super) fn inspect(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>)> {
+    let (kind, family, _) = read_header(file, bytes)?;
+    Ok((kind, family))
+}
+
+#[derive(Default)]
+struct Credits {
+    creator: String,
+    tags: Vec<String>,
+    triggers: Vec<String>,
+}
+
+fn labels(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.filter(|t| t.len() <= 16384) else {
+        return vec![];
+    };
+    let raw = raw.trim();
+    let input = if raw.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+    } else {
+        raw.split([',', ';']).take(128).map(str::to_owned).collect()
+    };
+    let mut seen = std::collections::HashSet::new();
+    input
+        .iter()
+        .take(128)
+        .map(|word| word.trim())
+        .filter(|word| {
+            !word.is_empty()
+                && word.len() <= 256
+                && !word.chars().any(char::is_control)
+                && seen.insert(word.to_lowercase())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>, Credits)> {
     file.rewind()?;
     let mut len = [0; 8];
     file.read_exact(&mut len)?;
@@ -103,7 +140,18 @@ pub(super) fn inspect(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'sta
     } else {
         Kind::Other
     };
-    Ok((kind, family))
+    // Read explicit catalog metadata only. Training captions, tag frequency
+    // tables and other private training metadata never become filter chips.
+    let credits = Credits {
+        creator: get("modelspec.author")
+            .map(str::trim)
+            .filter(|v| v.len() <= 256 && !v.chars().any(char::is_control))
+            .unwrap_or_default()
+            .to_owned(),
+        tags: labels(get("modelspec.tags")),
+        triggers: labels(get("modelspec.trigger_phrase")),
+    };
+    Ok((kind, family, credits))
 }
 
 /// GGUF weights are accepted as local user files only. Check the fixed header
@@ -143,21 +191,27 @@ fn local(path: &Path) -> Result<Model> {
         .file_stem()
         .and_then(|s| s.to_str())
         .context("Unsupported filename.")?;
-    let (kind, family) = match path
+    let (kind, family, credits) = match path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
         .as_str()
     {
-        "safetensors" => inspect(&mut file, bytes)?,
-        "gguf" => gguf(&mut file, bytes)?,
+        "safetensors" => read_header(&mut file, bytes)?,
+        "gguf" => {
+            let (kind, family) = gguf(&mut file, bytes)?;
+            (kind, family, Credits::default())
+        }
         _ => bail!("Choose a .safetensors or .gguf model."),
     };
     Ok(Model {
         path: Some(path.to_owned()),
         modified_ms: modified_ms(&file),
         source: "Local".to_owned(),
+        creator: credits.creator,
+        tags: credits.tags,
+        triggers: credits.triggers,
         bytes,
         kind,
         name: name.to_owned(),

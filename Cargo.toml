@@ -1,17 +1,20 @@
 [package]
 name = "bop-not-slop"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
 
 [dependencies]
+libloading = "=0.8.9"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
 anyhow = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "=1.0.28"
 sha2 = "0.10"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
+png = "=0.18.1"
 walkdir = "2"
 tempfile = "3"
 url = "2.5"
@@ -32,3 +35,15 @@ debug = 0
 [profile.release]
 strip = true
 opt-level = 3
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_SystemInformation"] }
+
+[profile.preview]
+inherits = "dev"
+incremental = true
+debug = 0
+opt-level = 1
+
+[profile.preview.package."*"]
+opt-level = 2

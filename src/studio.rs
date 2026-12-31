@@ -1,9 +1,16 @@
-use crate::{app::*, sky::*, ui::*};
+mod effects;
+pub(crate) mod memory;
+use crate::{
+    app::*,
+    icons::{self, Icon},
+    sky::*,
+    ui::*,
+};
 use bop_not_slop::{
     catalog::Kind,
+    export::Format,
     generation::{self, Generation},
     runtime::*,
-    training,
 };
 use eframe::egui::*;
 use std::{
@@ -12,109 +19,54 @@ use std::{
 };
 
 impl Studio {
-    pub fn settings(&mut self, ctx: &Context) {
-        let c = accent(self.s.view.theme);
-        CentralPanel::default().frame(Frame::new().inner_margin(20)).show(ctx,|ui|{
-            ScrollArea::vertical().show(ui,|ui|{
-                ui.columns(3,|cols|{
-                    card().show(&mut cols[0],|ui|{
-                        ui.set_min_width(ui.available_width());
-                        section(ui,"01   /   Generation");
-                        title(ui,"Choose an engine");
-                        hint(ui,format!("{}\nNative sd-cli  ·  {}",self.hardware,generation::RELEASE));
-                        if !self.installing(false)&&!self.installing(true)&&!bop_not_slop::bootstrap::plan(&self.s.workers).is_empty()&&full(ui,"Set up missing components").clicked(){
-                            self.s.setup_attempted=false; self.ctx.request_repaint();
-                        }
-                        if self.installing(false){hint(ui,"Renderer setup in progress. View Queue for details.");}
-                        else if self.s.workers.renderer.as_os_str().is_empty(){hint(ui,"Choose Vulkan for general GPU support. CUDA requires compatible NVIDIA drivers. CPU is slower.");}
-
-                        else{hint(ui,format!("Active   ·   {}",self.s.workers.renderer.display()));}
-                        for e in generation::engines(){
-                            rule(ui);
-                            ui.label(&e.name);
-                            if !self.installing(false)&&full(ui,&format!("Install   ·   {}",bytes(e.bytes))).clicked(){self.enqueue(Task::Renderer(e.name));}
-                        }
-                        if full(ui,"Locate sd-cli").clicked(){self.pick(Pick::Renderer);}
-                        ui.hyperlink_to("Renderer source & license  ↗","https://github.com/leejet/stable-diffusion.cpp");
-                        rule(ui);
-                        section(ui,"Training");
-                        hint(ui,format!("Plakat {}  ·  choose a build compatible with your device.",training::VERSION));
-                        if self.installing(true){hint(ui,"Trainer setup in progress. View Queue for details.");}
-                        if !self.s.workers.trainer.as_os_str().is_empty(){hint(ui,self.s.workers.trainer.display().to_string());}
-                        for (label,cuda) in [(training::CUDA_ENGINE_INFO,true),(training::ENGINE_INFO,false)]{
-                            if !label.is_empty()&&!self.installing(true)&&full(ui,&format!("Install  ·  {label}")).clicked(){self.enqueue(Task::Trainer(cuda));}
-                        }
-                        if full(ui,"Locate Plakat").clicked(){self.pick(Pick::Trainer);}
-                        hint(ui,"Only choose trusted executables. Both workers run with your local permissions.");
-                        ui.hyperlink_to("Trainer source & license  ↗","https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.1.1/trainer-licenses");
-                        rule(ui);
-                        section(ui,"SD 1.5 training base");
-                        hint(ui,"Optional download for offline training. Includes the CLIP tokenizer. Review both sources first.");
-                        ui.hyperlink_to("SD 1.5 model & terms  ↗","https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5");
-                        ui.hyperlink_to("CLIP tokenizer  ↗","https://huggingface.co/openai/clip-vit-large-patch14");
-                        if full(ui,"Prepare training files   ·   2.14 GB").clicked(){self.enqueue(Task::TrainingBase);}
-                    });
-                    card().show(&mut cols[1],|ui|{
-                        ui.set_min_width(ui.available_width());
-                        section(ui,"02   /   Weights");
-                        title(ui,"Start small");
-                        hint(ui,"Use your own models or review the terms before downloading each optional file.");
-                        if primary(ui,"Index an existing folder",c).clicked(){self.pick(Pick::Folder);}
-                        for w in generation::starter_weights(){
-                            rule(ui);title(ui,&w.name);
-                            hint(ui,if w.name.starts_with("SDXS"){"Quick 512 px drafts. Set steps and guidance to 1. Detail is limited."}else{"Region detector for Create. The newest download becomes active."});
-                            ui.hyperlink_to(format!("{}   ·   Model card  ↗",w.license),&w.source);
-                            if full(ui,&format!("Download   ·   {}",bytes(w.bytes))).clicked(){self.enqueue(Task::Weight(w.name));}
-                        }
-                        rule(ui);
-                        hint(ui,"Downloads and local jobs appear in Queue.");
-                        if full(ui,"Open queue").clicked(){self.s.page=Page::Queue;}
-                    });
-                    card().show(&mut cols[2],|ui|{
-                        ui.set_min_width(ui.available_width());
-                        section(ui,"03   /   Preferences");
-                        title(ui,&format!("Bop Not Slop  {}",bop_not_slop::updates::CURRENT));
-                        ui.checkbox(&mut self.s.updates.automatic,"Check for updates daily");
-                        if self.checking_updates{hint(ui,"Checking GitHub…");}
-                        else{
-                            hint(ui,self.s.updates.status(stamp()));
-                            if full(ui,"Check now").clicked(){self.check_updates();}
-                        }
-                        ui.hyperlink_to("Release notes & downloads  ↗",bop_not_slop::updates::PAGE);
-                        ui.hyperlink_to("Third-party notices  ↗","https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.1.1");
-                        rule(ui);
-                        title(ui,"Workspace");
-                        hint(ui,format!("First UI pass   ·   {:.0} ms",self.elapsed));
-                        hint(ui,self.root.display().to_string());
-                        if let Ok(n)=fs2::available_space(&self.root){row(ui,"Free space",&bytes(n));}
-                        if full(ui,"Show data folder").clicked(){self.open(self.root.clone());}
-                        rule(ui);
-                        section(ui,"Accounts");
-                        hint(ui,"Optional API keys stay in memory until you exit. Use a separate key for each source.");
-                        for (i,name) in ["Civitai","Civitai.red"].iter().enumerate(){
-                            ui.label(*name);
-                            ui.add(TextEdit::singleline(&mut self.tokens[i]).password(true).hint_text("API key").desired_width(f32::INFINITY));
-                        }
-                        rule(ui);
-                        section(ui,"Motion");
-                        ui.checkbox(&mut self.s.view.reduced,"Reduced motion");
-                        ui.checkbox(&mut self.s.view.animate,"Rotate galaxy");
-                        hint(ui,"Drag to rotate. Use arrows to select a model and / to search.");
-                        rule(ui);
-
-                        hint(ui,"Your prompts, training images and history stay on this device. Provider searches and downloads require network access.");
-                    });
-                });
+    fn export_menu(&mut self, ui: &mut Ui, path: &std::path::Path, wide: bool) {
+        let button = if wide {
+            Icon::Download.full(ui, "Export image")
+        } else {
+            Icon::Download.action(ui, "Export")
+        };
+        let button =
+            button.on_hover_text("PNG, WebP, JPEG, TIFF or BMP. Generation settings stay private.");
+        Popup::menu(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(204.);
+                let mut quality = self.s.jpeg_quality.unwrap_or(92).clamp(1, 100);
+                for (format, help) in [
+                    (Format::Png, "Lossless. Supports transparency."),
+                    (
+                        Format::WebP,
+                        "Lossless WebP. Keeps transparency and full resolution.",
+                    ),
+                    (Format::Tiff, "Lossless TIFF for editing."),
+                    (Format::Bmp, "Uncompressed bitmap. Larger files."),
+                    (
+                        Format::Jpeg(quality),
+                        "Smaller, lossy image. Transparent areas become white.",
+                    ),
+                ] {
+                    if full(ui, format.label()).on_hover_text(help).clicked() {
+                        ui.close();
+                        self.pick(Pick::Export(path.to_owned(), format));
+                    }
+                }
+                ui.spacing_mut().slider_width = 84.;
+                if ui
+                    .add(Slider::new(&mut quality, 1..=100).text("JPEG quality"))
+                    .changed()
+                {
+                    self.s.jpeg_quality = Some(quality);
+                }
             });
-        });
     }
+
     pub fn queue(&mut self, ctx: &Context) {
         let col = accent(self.s.view.theme);
         CentralPanel::default().frame(Frame::new().inner_margin(22)).show(ctx,|ui|{
             ui.heading("Queue");
             hint(ui,"One job runs at a time to limit memory pressure. An interrupted job waits for your approval to retry.");
             if self.s.jobs.is_empty(){hint(ui,"No jobs yet. Create an image or add a model to begin.");}
-            let mut retry=None;let mut open=None;
+            let mut retry=None;let mut open=None;let mut review=None;
             ScrollArea::vertical().show(ui,|ui|{
                 for j in self.s.jobs.iter_mut().rev(){
                     card().show(ui,|ui|{
@@ -124,7 +76,9 @@ impl Studio {
                             title(ui,&j.task.title());
                             if j.millis>0{hint(ui,format!("{:.2} s",j.millis as f64/1e3));}
                             if matches!(j.status,Status::Interrupted|Status::Cancelled|Status::Failed)&&ui.button("Retry").clicked(){retry=Some(j.task.clone());}
-                            if j.status==Status::Waiting&&ui.button("Remove").clicked(){j.status=Status::Cancelled;}
+                            if j.status==Status::Waiting&&ui.button("Remove").clicked(){j.status=Status::Cancelled;
+                                if let Task::Generate(_,Some(parent))=j.task {review=Some(parent);}
+                            }
                             if let Some(out)=&j.output{
                                 if ui.button("Show folder").clicked(){open=out.parent().map(|d|d.to_owned());}
                                 if matches!(j.task,Task::Generate(..))&&ui.button("View image").clicked(){self.s.viewing=Some(j.id);self.show_source=false;self.s.page=Page::Create;}
@@ -133,23 +87,33 @@ impl Studio {
                         if !j.note.is_empty(){ui.label(&j.note);}
                         if let Some(active)=&self.active&&active.id==j.id{
                             let (a,b)=active.progress;
-                            ui.horizontal(|ui|{
+                            ui.horizontal_wrapped(|ui|{
                                 if ui.button("Cancel").clicked(){active.cancel.store(true,Ordering::Relaxed);}
                                 if b>0{
                                     ui.add(ProgressBar::new((a as f32/b as f32).min(1.)).desired_width(260.).show_percentage().fill(col));
                                     hint(ui,format!("{a} / {b}"));
                                 }else{hint(ui,"Preparing or waiting for the engine");}
                                 hint(ui,format!("{:.1} s",active.start.elapsed().as_secs_f32()));
+                                if let Some(eta) = active.remaining {
+                                    let seconds = eta.as_secs().max(1);
+                                    let time = if seconds >= 3600 {
+                                        format!("{} h {} min", seconds/3600, (seconds/60)%60)
+                                    } else if seconds >= 60 {
+                                        format!("{} min {} s", seconds/60, seconds%60)
+                                    } else { format!("{seconds} s") };
+                                    ui.label(format!("~{time} left")).on_hover_text("Estimate from completed steps in this run. Saving and verification may take longer.");
+                                }
                             });
                         }
                     });
                 }
             });
+            if let Some(parent)=review{self.check_samples(parent);}
             if let Some(t)=retry{self.enqueue(t);}
             if let Some(p)=open{self.open(p);}
         });
     }
-    fn open(&self, p: PathBuf) {
+    pub fn open(&self, p: PathBuf) {
         self.spawn(move || {
             open::that(p)?;
             Ok(Msg::Note("Opened folder".into()))
@@ -162,7 +126,7 @@ impl Studio {
         let id = id?;
         self.s.jobs.iter().find(|j| j.id == id)?.output.clone()
     }
-    fn submit(&mut self) {
+    pub fn submit(&mut self) {
         let mut g = self.s.gen_settings.clone();
         if self.s.workers.renderer.as_os_str().is_empty() && !self.installing(false) {
             self.s.page = Page::Setup;
@@ -177,11 +141,35 @@ impl Studio {
             self.error(e.to_string());
             return;
         }
-        if let Some(base) = self
+        let base = self
             .models
             .iter()
-            .find(|m| m.path.as_ref() == Some(&g.model))
+            .find(|m| m.path.as_ref() == Some(&g.model));
+        if let Err(err) = g
+            .effects
+            .check_family(base.map_or("", |m| m.family.as_str()))
         {
+            self.error(err.to_string());
+            return;
+        }
+        if let Some(base) = base {
+            if let Some((w, h)) = crate::presets::canvas_suggestion(&g, &base.family)
+                && self
+                    .s
+                    .workers
+                    .renderer
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|name| {
+                        name.to_string_lossy()
+                            .starts_with(&format!("sd-{}-", generation::RELEASE))
+                    })
+            {
+                self.error(format!(
+                    "Use Fit · {w} × {h} under Canvas. This renderer needs 64 px increments."
+                ));
+                return;
+            }
             for l in &g.loras {
                 if self
                     .models
@@ -198,6 +186,10 @@ impl Studio {
             }
         }
         if g.init.is_some() && !self.boxes.is_empty() {
+            if g.effects.detail || g.effects.regional {
+                self.error("Clear manual masks before using auto detail or regional prompts.");
+                return;
+            }
             let file = self.root.join(format!("mask-{}.png", stamp()));
             let buf = match bop_not_slop::region_mask::region_mask(g.width, g.height, &self.boxes) {
                 Ok(buf) => buf,
@@ -246,12 +238,30 @@ impl Studio {
             if compact { 284. } else { 340. },
             "compose",
             |ui| {
-                if ui.link("Open recipe").clicked() {
+                if ui
+                    .link("Open recipe")
+                    .on_hover_text("Open a BNO recipe or a PNG with BNO or Forge settings.")
+                    .clicked()
+                {
                     self.pick(Pick::LoadRecipe);
+                }
+                if self
+                    .embedded
+                    .as_ref()
+                    .is_some_and(|(path, _)| self.s.gen_settings.init.as_ref() == Some(path))
+                    && full(ui, "Restore PNG settings")
+                        .on_hover_text(
+                            "Apply the embedded settings. Use Undo restore in History to go back.",
+                        )
+                        .clicked()
+                    && let Some((_, recipe)) = self.embedded.take()
+                {
+                    self.handle(Msg::ImageRecipe(None, recipe));
                 }
                 let g = &mut self.s.gen_settings;
                 section(ui, "Base model");
                 ComboBox::from_id_salt("base")
+                    .icon(icons::combo_arrow)
                     .width(ui.available_width())
                     .selected_text(if g.model.as_os_str().is_empty() {
                         "Choose a checkpoint".to_owned()
@@ -262,7 +272,7 @@ impl Studio {
                         for m in self
                             .models
                             .iter()
-                            .filter(|m| m.kind != Kind::Lora && m.path.is_some())
+                            .filter(|m| m.kind == Kind::Checkpoint && m.path.is_some())
                         {
                             let path = m.path.as_ref().unwrap();
                             if ui
@@ -270,10 +280,7 @@ impl Studio {
                                 .on_hover_text(path.display().to_string())
                                 .clicked()
                             {
-                                g.model = path.clone();
-                                if m.family == "SDXS" {
-                                    draft(g);
-                                }
+                                crate::presets::choose_checkpoint(g, m, &self.models);
                             }
                         }
                     });
@@ -304,7 +311,7 @@ impl Studio {
                             .iter()
                             .find(|m| m.path.as_ref() == Some(&l.path));
                         ui.horizontal(|ui| {
-                            if ui.small_button("×").clicked() {
+                            if Icon::Close.button(ui, "Remove LoRA").clicked() {
                                 remove = Some(i);
                             }
                             ui.label(short(
@@ -315,8 +322,8 @@ impl Studio {
                         ui.add(Slider::new(&mut l.weight, -1.0..=2.0).step_by(0.05));
                         if let Some(m) = m
                             && !m.triggers.is_empty()
-                            && ui
-                                .small_button("+  Insert trigger words")
+                            && Icon::Add
+                                .action(ui, "Insert trigger words")
                                 .on_hover_text(m.triggers.join(", "))
                                 .clicked()
                         {
@@ -330,10 +337,8 @@ impl Studio {
                 if let Some(i) = remove {
                     g.loras.remove(i);
                 }
-                if full(ui, "+   Choose LoRA").clicked() {
-                    self.clear_filters();
-                    self.kind = Kind::Lora;
-                    self.s.page = Page::Library;
+                if Icon::Add.full(ui, "Choose LoRA").clicked() {
+                    self.browse_loras();
                 }
                 rule(ui);
                 let g = &mut self.s.gen_settings;
@@ -361,6 +366,17 @@ impl Studio {
                             .suffix(" px"),
                     );
                 });
+                let family = self
+                    .models
+                    .iter()
+                    .find(|m| m.path.as_ref() == Some(&g.model))
+                    .map_or("", |m| m.family.as_str());
+                if let Some((w,h))=crate::presets::canvas_suggestion(g,family)
+                    && full(ui,&format!("Fit · {w} × {h}"))
+                        .on_hover_text("Align each side to 64 px for this model. The original image stays unchanged.")
+                        .clicked() {
+                    (g.width,g.height)=(w,h);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Seed");
                     ui.add(DragValue::new(&mut g.seed).speed(1));
@@ -399,8 +415,44 @@ impl Studio {
             "controls",
             |ui| {
                 let mut pick = None;
+                let memory = memory::Memory::from_studio(self);
                 let g = &mut self.s.gen_settings;
                 section(ui, "Sampling");
+                let family = self
+                    .models
+                    .iter()
+                    .find(|m| m.path.as_ref() == Some(&g.model))
+                    .map_or("", |m| m.family.as_str());
+                let supported = crate::presets::supports(g, family);
+                ui.horizontal_wrapped(|ui| {
+                    use crate::presets::Preset;
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    for (preset, help) in [
+                        (
+                            Preset::Draft,
+                            "Try fewer sampling steps with the selected checkpoint.",
+                        ),
+                        (
+                            Preset::Balanced,
+                            "Apply a balanced sampling recipe for this model family.",
+                        ),
+                        (
+                            Preset::Studio,
+                            "Favor detail. Disable approximate denoising caches.",
+                        ),
+                    ] {
+                        if ui
+                            .add_enabled(supported, Button::new(format!("{preset:?}")).small())
+                            .on_hover_text(help)
+                            .on_disabled_hover_text(
+                                "Choose a recognized SD, SDXL or SDXS text-to-image checkpoint.",
+                            )
+                            .clicked()
+                        {
+                            preset.apply(g, family);
+                        }
+                    }
+                });
                 ui.add(Slider::new(&mut g.steps, 1..=100).text("Steps"));
                 ui.add(Slider::new(&mut g.cfg, 0.0..=20.).text("CFG").step_by(0.1));
                 ui.horizontal_wrapped(|ui| {
@@ -464,10 +516,17 @@ impl Studio {
                         }
                     }
                 }
+                let acquire = effects::tools(
+                    ui,
+                    g,
+                    family,
+                    self.s.detector.as_deref(),
+                    &self.s.jobs,
+                    &mut pick,
+                );
                 rule(ui);
                 section(ui, "Performance");
-                ui.checkbox(&mut g.low_memory, "Save memory")
-                    .on_hover_text("Offload and tile supported operations. This can reduce speed.");
+                memory.generation(ui, g);
                 hint(ui, "Denoising cache");
                 combo(ui, "cache", &mut g.cache, generation::CACHES);
                 if g.cache != "off" {
@@ -476,34 +535,36 @@ impl Studio {
                         "Approximate caching may change details. Use ucache for UNet and easycache for DiT.",
                     );
                 }
-                ui.collapsing("Device & limits", |ui| {
-                    combo(ui, "backend", &mut g.backend, generation::BACKENDS);
-                    ui.add(
-                        DragValue::new(&mut g.vram_gb)
-                            .range(0..=1024)
-                            .suffix(" GB VRAM"),
-                    );
-                    ui.add(
-                        DragValue::new(&mut g.threads)
-                            .range(0..=512)
-                            .suffix(" CPU threads"),
-                    );
-                    hint(ui, "0 uses engine defaults.");
-                });
-                ui.collapsing("Separate weights", |ui| {
-                    ui.checkbox(&mut g.split_model, "Diffusion only base");
-                    for (label, slot, which) in [
-                        ("VAE", &mut g.vae, Pick::Vae),
-                        ("CLIP L", &mut g.clip_l, Pick::ClipL),
-                        ("CLIP G", &mut g.clip_g, Pick::ClipG),
-                        ("T5 XXL", &mut g.t5xxl, Pick::T5),
-                        ("LLM", &mut g.llm, Pick::Llm),
-                    ] {
-                        if optional_file(ui, label, slot) {
-                            pick = Some(which);
+                CollapsingHeader::new("Device & threads")
+                    .icon(icons::disclosure)
+                    .show(ui, |ui| {
+                        combo(ui, "backend", &mut g.backend, generation::BACKENDS);
+                        ui.add(
+                            DragValue::new(&mut g.threads)
+                                .range(0..=512)
+                                .suffix(" CPU threads"),
+                        );
+                        hint(ui, "0 uses engine defaults.");
+                    });
+                CollapsingHeader::new("Separate weights")
+                    .icon(icons::disclosure)
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut g.split_model, "Diffusion only base");
+                        for (label, slot, which) in [
+                            ("VAE", &mut g.vae, Pick::Vae),
+                            ("CLIP L", &mut g.clip_l, Pick::ClipL),
+                            ("CLIP G", &mut g.clip_g, Pick::ClipG),
+                            ("T5 XXL", &mut g.t5xxl, Pick::T5),
+                            ("LLM", &mut g.llm, Pick::Llm),
+                        ] {
+                            if optional_file(ui, label, slot) {
+                                pick = Some(which);
+                            }
                         }
-                    }
-                });
+                    });
+                if let Some(name) = acquire {
+                    self.enqueue(Task::Weight(name));
+                }
                 if detect {
                     self.detect();
                 }
@@ -515,6 +576,9 @@ impl Studio {
         CentralPanel::default()
             .frame(Frame::new().inner_margin(14))
             .show(ctx, |ui| {
+                if self.live_canvas(ui) {
+                    return;
+                }
                 let path = if self.show_source {
                     self.s.gen_settings.init.clone()
                 } else {
@@ -578,8 +642,8 @@ impl Studio {
                         if !self.show_source && ui.button("Refine this").clicked() {
                             self.selected(Pick::Init, path.clone());
                         }
-                        if !self.show_source && ui.button("Export PNG").clicked() {
-                            self.pick(Pick::Export(path));
+                        if !self.show_source {
+                            self.export_menu(ui, &path, false);
                         }
                         if ui.button("History").clicked() {
                             self.s.page = Page::History;
@@ -587,13 +651,13 @@ impl Studio {
                     });
                 } else {
                     let r = ui.available_rect_before_wrap();
-                    let t = if self.s.view.reduced {
-                        0.
-                    } else {
-                        ctx.input(|i| i.time) as f32
-                    };
-                    self.sky
-                        .orbit(ui.painter(), r.center() - vec2(0., 65.), 50., col, t);
+                    self.sky.orbit(
+                        ui,
+                        r.center() - vec2(0., 65.),
+                        50.,
+                        col,
+                        self.s.view.reduced,
+                    );
                     ui.painter().text(
                         r.center() + vec2(0., 18.),
                         Align2::CENTER_CENTER,
@@ -627,198 +691,6 @@ fn draft(g: &mut Generation) {
     g.sdxs_defaults();
 }
 impl Studio {
-    pub fn train(&mut self, ctx: &Context) {
-        let c = accent(self.s.view.theme);
-        show_panel(ctx, true, 310., "dataset", |ui| {
-            section(ui, "01   /   Dataset");
-            title(ui, "Train a style LoRA");
-            hint(
-                ui,
-                "Choose a normal folder with at least three images. Originals stay untouched.",
-            );
-            if primary(ui, "Choose image folder", c).clicked() {
-                self.pick(Pick::Dataset);
-            }
-            if !self.s.training.folder.as_os_str().is_empty() {
-                ui.add(Label::new(self.s.training.folder.display().to_string()).wrap());
-                if ui.button("Rescan images").clicked() {
-                    self.inspect();
-                }
-            }
-            if let Some(data) = &self.data {
-                row(ui, "Ready", &format!("{} images", data.samples.len()));
-                for warning in data.warnings.iter().take(5) {
-                    hint(ui, warning);
-                }
-                rule(ui);
-                ScrollArea::vertical().max_height(245.).show_rows(
-                    ui,
-                    28.,
-                    data.samples.len(),
-                    |ui, range| {
-                        for i in range {
-                            ui.selectable_value(
-                                &mut self.pic,
-                                i,
-                                short(&filename(&data.samples[i].path), 28),
-                            );
-                        }
-                    },
-                );
-            }
-            rule(ui);
-            hint(
-                ui,
-                "Export a Kohya dataset config to use the same folder with other trainers.",
-            );
-            if full(ui, "Export dataset.toml").clicked() {
-                self.pick(Pick::Kohya(self.s.training.clone()));
-            }
-        });
-        show_panel(ctx, false, 311., "training", |ui| {
-            section(ui, "02   /   Settings");
-            let t = &mut self.s.training;
-            title(ui, "Base family");
-            combo(ui, "trainbase", &mut t.base, &["sdxl", "sd15", "sd21"]);
-            hint(
-                ui,
-                "First use downloads the selected base from Hugging Face. Allow several GB of free space.",
-            );
-            ui.hyperlink_to(
-                "Review base terms  ↗",
-                match t.base.as_str() {
-                    "sdxl" => "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0",
-                    "sd21" => "https://huggingface.co/nlightcho/stable-diffusion-2-1",
-                    _ => "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5",
-                },
-            );
-            section(ui, "Trigger phrase");
-            ui.add(TextEdit::singleline(&mut t.trigger).desired_width(f32::INFINITY));
-            ui.checkbox(&mut t.captions, "Use .txt captions with trigger");
-            hint(ui, "Per image captions require the Bop trainer.");
-            ui.add(Slider::new(&mut t.repeats, 1..=100).text("Repeats"));
-            ui.add(Slider::new(&mut t.rank, 1..=64).text("Rank"));
-            ui.add(
-                Slider::new(&mut t.size, 128..=1024)
-                    .step_by(64.)
-                    .text("Pixels"),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Learning rate");
-                ui.add(
-                    DragValue::new(&mut t.lr)
-                        .speed(0.000001)
-                        .fixed_decimals(6)
-                        .range(0.0000001..=0.01),
-                );
-            });
-            let resume = optional_file(ui, "Resume weights", &mut t.resume);
-            hint(
-                ui,
-                "Smaller crops save memory but can lose fine detail. Higher rank adds capacity and memory cost.",
-            );
-            rule(ui);
-            let count = self.data.as_ref().map_or(0, |d| d.samples.len());
-            let estimate = training::memory_gib(t, count);
-            row(
-                ui,
-                "Training steps",
-                &(count * t.repeats as usize).to_string(),
-            );
-            row(ui, "GPU memory estimate", &format!("~{estimate} GiB"));
-            if filename(&self.s.workers.trainer).starts_with("bop-trainer") {
-                hint(
-                    ui,
-                    "CPU training is experimental. It uses system RAM and can take much longer than GPU training. Try SD 1.5 with 256 px first.",
-                );
-            }
-            if filename(&self.s.workers.trainer)
-                .to_lowercase()
-                .contains("cuda")
-                && self.vram > 0
-                && estimate * 1024 > self.vram
-            {
-                ui.colored_label(Color32::LIGHT_RED, "Estimate exceeds free NVIDIA VRAM.");
-            }
-            if resume {
-                self.pick(Pick::Resume);
-            }
-            if self.s.workers.trainer.as_os_str().is_empty() && self.installing(true) {
-                hint(ui, "Preparing your trainer…");
-            } else if self.s.workers.trainer.as_os_str().is_empty() {
-                if full(ui, "Set up the trainer").clicked() {
-                    self.s.page = Page::Setup;
-                }
-            } else {
-                hint(
-                    ui,
-                    format!("Trainer   ·   {}", filename(&self.s.workers.trainer)),
-                );
-                if ui
-                    .add_enabled_ui(count >= 3, |ui| primary(ui, "Train LoRA", c))
-                    .inner
-                    .clicked()
-                {
-                    self.enqueue(Task::Train(self.s.training.clone()));
-                }
-            }
-            if self.active.is_some() && ui.link("Open queue").clicked() {
-                self.s.page = Page::Queue;
-            }
-        });
-        CentralPanel::default()
-            .frame(Frame::new().inner_margin(20))
-            .show(ctx, |ui| {
-                let sample = self
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.samples.get(self.pic))
-                    .cloned();
-                if let Some(s) = sample {
-                    row(
-                        ui,
-                        &short(&filename(&s.path), 25),
-                        &format!("{} × {}", s.width, s.height),
-                    );
-                    if let Some(t) = self.texture(Some(&s.path), None, 1024) {
-                        picture(
-                            ui,
-                            &t,
-                            vec2(
-                                ui.available_width(),
-                                (ui.available_height() - 150.).max(20.),
-                            ),
-                        );
-                    }
-                    section(ui, "Caption preview");
-                    ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(
-                            s.caption
-                                .as_deref()
-                                .unwrap_or("No sidecar caption. The trigger phrase will be used."),
-                        );
-                    });
-                } else {
-                    let r = ui.available_rect_before_wrap();
-                    self.sky
-                        .orbit(ui.painter(), r.center() - vec2(0., 50.), 41., c, 1.14);
-                    ui.painter().text(
-                        r.center() + vec2(0., 30.),
-                        Align2::CENTER_CENTER,
-                        "Drop an image folder here",
-                        strong(18.),
-                        TEXT,
-                    );
-                    ui.painter().text(
-                        r.center() + vec2(0., 64.),
-                        Align2::CENTER_CENTER,
-                        "PNG     JPG     WebP",
-                        FontId::proportional(13.),
-                        MUTED,
-                    );
-                }
-            });
-    }
     pub fn history(&mut self, ctx: &Context) {
         let c = accent(self.s.view.theme);
         let ids: Vec<_> = self
@@ -858,11 +730,45 @@ impl Studio {
         let Task::Generate(g, parent) = job.task else {
             return;
         };
+        let before_id = Id::new(("before-detail", job.id));
+        let mut show_before = ctx.data(|d| d.get_temp::<bool>(before_id).unwrap_or(false));
+        let original = job
+            .output
+            .as_ref()
+            .map(|p| p.with_extension("original.png"));
         show_panel(ctx, false, 292., "recipe", |ui| {
             section(ui, "Recipe");
             title(ui, &filename(&g.model));
             ui.label(&g.prompt);
             row(ui, "Canvas", &format!("{} × {}", g.width, g.height));
+            if g.effects.hires || g.effects.upscale {
+                let (w, h) = g.effects.output_size(&g);
+                row(ui, "Output", &format!("{w} × {h}"));
+            }
+            if g.effects.control {
+                row(ui, "ControlNet", &g.effects.control_type);
+            }
+            if g.effects.hires {
+                row(
+                    ui,
+                    "Second pass",
+                    &format!("{} steps", g.effects.second_steps),
+                );
+            }
+            if g.effects.upscale {
+                row(ui, "Upscale", &g.effects.upscaler);
+            }
+            if g.effects.detail {
+                row(
+                    ui,
+                    "Auto detail",
+                    &g.effects
+                        .detector
+                        .as_deref()
+                        .map(filename)
+                        .unwrap_or_default(),
+                );
+            }
             row(ui, "Seed", &g.seed.to_string());
             row(ui, "Steps", &g.steps.to_string());
             row(ui, "CFG", &g.cfg.to_string());
@@ -907,7 +813,27 @@ impl Studio {
                 self.s.gen_settings = self.s.snapshot.take().unwrap();
                 self.say("Restored previous settings");
             }
+            if (g.effects.detail || g.effects.upscale || g.effects.regional)
+                && full(
+                    ui,
+                    if show_before {
+                        "Hide original"
+                    } else {
+                        "Compare with original"
+                    },
+                )
+                .clicked()
+            {
+                if show_before || original.as_ref().is_some_and(|p| p.is_file()) {
+                    show_before = !show_before;
+                    ctx.data_mut(|d| d.insert_temp(before_id, show_before));
+                } else {
+                    self.say("No separate original. Auto detail keeps the first image when nothing is detected.");
+                }
+            }
             if full(ui, "Compare with this image").clicked() {
+                show_before = false;
+                ctx.data_mut(|d| d.insert_temp(before_id, false));
                 self.s.compare = Some(job.id);
             }
             if self.s.compare.is_some() && ui.button("Clear comparison").clicked() {
@@ -918,17 +844,24 @@ impl Studio {
                     Ok(body)=>self.pick(Pick::SaveRecipe(body)),Err(e)=>self.error(e.to_string())
                 }
             }
+            if let Some(path) = &job.output {
+                self.export_menu(ui, path, true);
+            }
             if let Some(path) = &job.output
-                && full(ui, "Export PNG").clicked()
+                && full(ui,"PNG with settings").on_hover_text("Includes prompts and model filenames in the image. Use Export image to keep settings private.").clicked()
             {
-                self.pick(Pick::Export(path.clone()));
+                match bop_not_slop::recipe::Recipe::from_run(&g,&self.models){
+                    Ok(recipe)=>self.pick(Pick::TaggedPng(path.clone(),Box::new(recipe))),Err(e)=>self.error(e.to_string())
+                }
             }
         });
         CentralPanel::default()
             .frame(Frame::new().inner_margin(14))
             .show(ctx, |ui| {
                 let mut paths: Vec<_> = job.output.into_iter().collect();
-                if let Some(other) = self.out(self.s.compare)
+                if show_before && let Some(first) = original {
+                    paths.insert(0, first);
+                } else if let Some(other) = self.out(self.s.compare)
                     && self.s.compare != Some(job.id)
                 {
                     paths.push(other);
@@ -942,5 +875,62 @@ impl Studio {
                     }
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashMap, path::Path, time::Instant};
+
+    #[test]
+    fn export_menu_opens_for_create_and_history() -> anyhow::Result<()> {
+        for wide in [false, true] {
+            let ctx = Context::default();
+            let dir = tempfile::tempdir()?;
+            let mut studio = Studio::new(&ctx, dir.path().into(), Instant::now())?;
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut frame = |click: Option<Pos2>| {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 480.))),
+                    ..Default::default()
+                };
+                if let Some(pos) = click {
+                    input.events.push(eframe::egui::Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        input.events.push(eframe::egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let out = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        studio.export_menu(ui, Path::new("sample.png"), wide)
+                    });
+                });
+                out.shapes
+                    .into_iter()
+                    .filter_map(|shape| match shape.shape {
+                        Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                        }
+                        _ => None,
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+            let labels = frame(None);
+            assert!(!labels.contains_key("JPEG"));
+            frame(Some(labels[if wide { "Export image" } else { "Export" }]));
+            frame(None);
+            let menu = frame(None);
+            for label in ["PNG", "WebP", "TIFF", "BMP", "JPEG", "JPEG quality"] {
+                assert!(menu.contains_key(label), "Missing {label} in {menu:?}");
+                assert!(menu[label].x < 300. && menu[label].y < 480.);
+            }
+        }
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-use crate::sky::*;
+use crate::{icons::Icon, sky::*};
 use eframe::egui::*;
 use std::path::{Path, PathBuf};
 
@@ -152,6 +152,7 @@ pub fn show_panel(ctx: &Context, left: bool, width: f32, id: &str, body: impl Fn
 }
 pub fn combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[&str]) {
     ComboBox::from_id_salt(id)
+        .icon(crate::icons::combo_arrow)
         .selected_text(value.as_str())
         .width(ui.available_width())
         .show_ui(ui, |ui| {
@@ -188,7 +189,7 @@ pub fn optional_file(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bo
     let mut pick = false;
     ui.horizontal(|ui| {
         if let Some(p) = path {
-            if ui.small_button("×").clicked() {
+            if Icon::Close.button(ui, "Remove file").clicked() {
                 *path = None;
             } else {
                 pick = ui
@@ -197,7 +198,7 @@ pub fn optional_file(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bo
                     .clicked();
             }
         } else {
-            pick = ui.button(format!("+  {label}")).clicked();
+            pick = Icon::Add.action(ui, label).clicked();
         }
     });
     pick

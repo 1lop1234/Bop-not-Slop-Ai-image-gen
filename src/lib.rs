@@ -1,8 +1,12 @@
 pub mod bootstrap;
 pub mod catalog;
+pub mod export;
 pub mod generation;
+pub mod hardware;
 pub mod recipe;
 pub mod region_mask;
 pub mod runtime;
+pub mod tagger;
 pub mod training;
 pub mod updates;
+pub mod vision;

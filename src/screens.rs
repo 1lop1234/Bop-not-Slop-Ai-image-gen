@@ -96,7 +96,8 @@ fn render(app: &mut Studio, size: Vec2) -> Result<image::RgbImage> {
     let mut atlas = Atlas::new();
     let mut screen = image::RgbImage::new(size.x as u32, size.y as u32);
     // Give scroll areas, side panels and text wraps time to settle before drawing.
-    for frame in 0..3 {
+    let start = Instant::now();
+    for frame in 0.. {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(frame as f64 / 60.),
@@ -115,7 +116,7 @@ fn render(app: &mut Studio, size: Vec2) -> Result<image::RgbImage> {
                 atlas.insert(id, (*source).clone());
             }
         }
-        if frame == 2 {
+        if frame >= 2 && app.pending == 0 && !app.loading_covers() {
             ensure!(out.pixels_per_point == 1.);
             let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
             ensure!(!meshes.is_empty(), "empty UI");
@@ -129,6 +130,14 @@ fn render(app: &mut Studio, size: Vec2) -> Result<image::RgbImage> {
                     triangle(&mut screen, primitive.clip_rect, texture, points);
                 }
             }
+            break;
+        }
+        if frame >= 2 {
+            ensure!(
+                start.elapsed().as_secs() < 60,
+                "Timed out waiting for previews"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         for id in out.textures_delta.free {
             atlas.remove(&id);
@@ -149,11 +158,7 @@ fn capture() -> Result<()> {
         .unwrap_or_else(|| std::env::temp_dir().join("bop-screens"));
     fs::create_dir_all(&dir)?;
     let online = std::env::var_os("BOP_SCREEN_ONLINE").is_some();
-    let models = if online {
-        catalog::search("Civitai", "", "All", Kind::Lora, None)?
-    } else {
-        Vec::new()
-    };
+    let cache = tempfile::tempdir()?;
     let pages = [
         Page::Discover,
         Page::Library,
@@ -174,14 +179,78 @@ fn capture() -> Result<()> {
             render(&mut app, size)?.save(&file)?;
             eprintln!("Rendered {}", file.display());
         }
-        if online {
+        {
             let temp = tempfile::tempdir()?;
+            let mut app = Studio::new(&Context::default(), temp.path().into(), Instant::now())?;
+            review_fixture(&mut app)?;
+            render(&mut app, size)?.save(dir.join(format!("review{suffix}.png")))?;
+        }
+        if online {
             let ctx = Context::default();
-            let mut app = Studio::new(&ctx, temp.path().to_path_buf(), Instant::now())?;
-            app.models = models.clone();
-            render(&mut app, size)?.save(dir.join(format!("catalog{suffix}.png")))?;
+            let mut app = Studio::new(&ctx, cache.path().to_owned(), Instant::now())?;
+            if suffix.is_empty() {
+                app.start_discovery();
+            }
+            let screen = render(&mut app, size)?;
+            ensure!(!app.models.is_empty(), "No provider returned listings");
+            eprintln!("{} model listings", app.models.len());
+            screen.save(dir.join(format!("catalog{suffix}.png")))?;
+            app.save_state();
+            drop(app);
+            let mut details =
+                Studio::new(&Context::default(), cache.path().to_owned(), Instant::now())?;
+            details.right = true;
+            render(&mut details, size)?.save(dir.join(format!("details{suffix}.png")))?;
         }
     }
+    Ok(())
+}
+
+// Exercise the controls that only appear with a project and saved comparisons.
+// Use temporary synthetic fixtures so no user images are read during capture.
+fn review_fixture(app: &mut Studio) -> Result<()> {
+    use bop_not_slop::{
+        runtime::{Job, Status, Task},
+        training,
+    };
+    app.s.page = Page::Train;
+    let t = &mut app.s.training;
+    t.folder = app.root.join("Color studies");
+    t.buckets = true;
+    t.captions = true;
+    t.sample_checkpoints = true;
+    t.sample_model = Some("example.safetensors".into());
+    fs::create_dir(&t.folder)?;
+    for (i, (width, height)) in [(192, 128), (128, 192), (160, 160)].into_iter().enumerate() {
+        let path = t.folder.join(format!("Study {}.png", i + 1));
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let tone = (i * 63) as u8;
+            image::Rgb([
+                tone + (x / 2) as u8,
+                50 + (y / 2) as u8,
+                230 - ((x + y) / 3) as u8,
+            ])
+        })
+        .save(&path)?;
+        if i == 0 {
+            fs::write(path.with_extension("txt"), "gradient, blue")?;
+        }
+    }
+    let data = training::inspect(&t.folder)?;
+    app.review = Some(training::review::inspect(&data, t));
+    let mut run = Job::new(Task::Train(Box::new(t.clone())), &[]);
+    run.status = Status::Done;
+    let id = run.id;
+    app.s.jobs.push(run);
+    let settings = t.clone();
+    fs::write(app.root.join("style-sdxl-step10.safetensors"), [])?;
+    let output = app.root.join("style-sdxl.safetensors");
+    ensure!(app.schedule_samples(id, &settings, &output) == data.samples.len());
+    for (job, sample) in app.s.jobs.iter_mut().skip(1).zip(&data.samples) {
+        job.status = Status::Done;
+        job.output = Some(sample.path.clone());
+    }
+    app.data = Some(data);
     Ok(())
 }
 
@@ -207,14 +276,15 @@ fn frame_timing() -> Result<()> {
         })
         .collect();
     app.query = "watercolor".into();
-    for list in [false, true] {
-        app.s.view.list = list;
+    for (pass, mode) in ["grid", "map", "list"].into_iter().enumerate() {
+        app.s.discovery.grid = mode == "grid";
+        app.s.view.list = mode == "list";
         let mut frames = Vec::with_capacity(100);
         for i in 0..105 {
             let start = Instant::now();
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1360., 850.))),
-                time: Some((i + if list { 105 } else { 0 }) as f64 / 60.),
+                time: Some((i + 105 * pass) as f64 / 60.),
                 ..Default::default()
             };
             let out = ctx.run(input, |cx| app.draw(cx));
@@ -226,7 +296,7 @@ fn frame_timing() -> Result<()> {
         }
         frames.sort();
         eprintln!(
-            "Studio setup {:?}, 10k Discover list={list}, 100 frames p50 {:?}, p95 {:?}",
+            "Studio setup {:?}, 10k Discover view={mode}, 100 frames p50 {:?}, p95 {:?}",
             startup, frames[49], frames[94]
         );
     }

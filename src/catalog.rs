@@ -6,11 +6,16 @@ use serde::{Deserialize, Serialize};
 
 mod local;
 mod network;
+mod tensor;
 mod transfer;
 
 pub use local::scan;
-pub use network::{preview, search, search_url};
-pub use transfer::install;
+pub use network::{
+    Refinements, popular, preview, search, search_url, valid_model_url, valid_preview_url,
+};
+pub use transfer::{attach_file, install};
+
+pub const SOURCES: [&str; 4] = ["Civitai", "Civitai.red", "Tensor.Art", "TensorHub"];
 
 pub const FAMILIES: &[&str] = &[
     "All",
@@ -25,6 +30,7 @@ pub const FAMILIES: &[&str] = &[
     "ZImageTurbo",
     "Qwen",
     "Anima",
+    "Krea 2",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +42,19 @@ pub enum Kind {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Origin {
+    pub tags: Vec<String>,
+    pub triggers: Vec<String>,
+    pub name: String,
+    pub family: String,
+    pub kind: Kind,
+    pub published: String,
+    pub preview: String,
+    pub download: String,
+    pub bytes: u64,
+    pub downloads: u64,
+    pub likes: u64,
     pub source: String,
     pub creator: String,
     pub url: String,
@@ -60,6 +78,8 @@ pub struct Model {
     pub tags: Vec<String>,
     pub triggers: Vec<String>,
     pub bytes: u64,
+    pub downloads: u64,
+    pub likes: u64,
     pub path: Option<PathBuf>,
     pub modified_ms: Option<u64>,
     pub kind: Kind,
@@ -67,6 +87,9 @@ pub struct Model {
     pub download: String,
     #[serde(skip)]
     index: OnceLock<String>,
+    // A per-tab view may have a different source from the canonical listing.
+    #[serde(skip)]
+    canonical_id: Option<String>,
 }
 
 impl Model {
@@ -74,9 +97,16 @@ impl Model {
         self.path.is_none() && network::download_url(self).is_ok()
     }
 
-    /// Catalog IDs use the provider's expected digest. Unhashed local files
-    /// retain their full path until a duplicate is verified.
+    /// Civitai uses a digest. Tensor listings keep their immutable version URL
+    /// after matching a file so bookmarks and selections remain valid.
+    /// Local files without digests retain their full path.
     pub fn id(&self) -> &str {
+        if let Some(id) = &self.canonical_id {
+            return id;
+        }
+        if tensor::supports(&self.source) && !self.url.is_empty() {
+            return &self.url;
+        }
         if !self.sha256.is_empty() {
             return &self.sha256;
         }
@@ -137,11 +167,71 @@ impl Model {
         if a != b {
             return Some(false);
         }
-        (self.family == other.family).then_some(true)
+        let standard_xl = |name: &str| matches!(name, "SDXL" | "SDXL 1.0");
+        (self.family == other.family || standard_xl(&self.family) && standard_xl(&other.family))
+            .then_some(true)
+    }
+
+    /// Select this platform's own creator terms, preview and download.
+    /// Older cached alternates that lack delivery metadata remain link-only
+    /// until the provider is refreshed. No source can borrow another's token.
+    pub fn for_source(&self, source: &str) -> Self {
+        let mut view = self.clone();
+        if self.source == source {
+            return view;
+        }
+        let Some(i) = view.alternates.iter().position(|o| o.source == source) else {
+            return view;
+        };
+        let origin = std::mem::replace(&mut view.alternates[i], self.origin());
+        view.index.take();
+        view.canonical_id = Some(self.id().to_owned());
+        view.source = origin.source;
+        view.creator = origin.creator;
+        view.tags = origin.tags;
+        view.triggers = origin.triggers;
+        view.version = origin.version;
+        view.url = origin.url;
+        view.license = origin.license;
+        view.download = origin.download;
+        view.preview = origin.preview;
+        view.likes = origin.likes;
+        view.downloads = origin.downloads;
+        view.published = origin.published;
+        if !origin.name.is_empty() {
+            view.name = origin.name;
+        }
+        if !origin.family.is_empty() {
+            view.family = origin.family;
+        }
+        if view.path.is_none() {
+            view.bytes = origin.bytes;
+            if origin.kind != Kind::Other {
+                view.kind = origin.kind;
+            }
+        }
+        if !valid_model_url(source, &view.url) || network::download_url(&view).is_err() {
+            view.download.clear();
+        }
+        if !valid_preview_url(source, &view.preview) {
+            view.preview.clear();
+        }
+        view
     }
 
     fn origin(&self) -> Origin {
         Origin {
+            tags: self.tags.clone(),
+            triggers: self.triggers.clone(),
+            name: self.name.clone(),
+            family: self.family.clone(),
+            kind: self.kind,
+            published: self.published.clone(),
+            preview: self.preview.clone(),
+            download: self.download.clone(),
+            bytes: self.bytes,
+            downloads: self.downloads,
+            likes: self.likes,
             source: self.source.clone(),
             creator: self.creator.clone(),
             url: self.url.clone(),
@@ -150,14 +240,51 @@ impl Model {
         }
     }
 
+    fn upsert_origin(&mut self, origin: Origin, fresh: bool) {
+        if origin.url == self.url || origin.url.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.alternates.iter_mut().find(|o| o.url == origin.url) {
+            if fresh && *existing != origin {
+                *existing = origin;
+                self.index.take();
+            }
+        } else {
+            self.alternates.push(origin);
+            self.index.take();
+        }
+    }
+
     fn combine(&mut self, mut other: Self) {
+        if self.path.is_some()
+            && self.url == other.url
+            && self.source == other.source
+            && self.kind == other.kind
+            && other.path.is_none()
+        {
+            // Refresh listing information independently of verified file details.
+            self.likes = other.likes;
+            self.downloads = other.downloads;
+            self.preview.clone_from(&other.preview);
+            self.license.clone_from(&other.license);
+            self.download.clone_from(&other.download);
+            self.tags.clone_from(&other.tags);
+            self.triggers.clone_from(&other.triggers);
+            self.creator.clone_from(&other.creator);
+            self.index.take();
+        }
         // A re-scan must never erase the verified attribution for a local install.
-        let refresh = self.path.is_none() && self.url == other.url && self.source == other.source;
+        let refresh = (self.path.is_none() || other.path.is_some())
+            && self.url == other.url
+            && self.source == other.source;
         let relink = self.source == "Local"
             && other.source == "Local"
             && self.path == other.path
             && (self.bytes != other.bytes || self.modified_ms != other.modified_ms);
-        if refresh || relink || (self.source == "Local" && other.source != "Local") {
+        let install = self.path.is_none() && other.path.is_some() && other.source != "Local";
+        let swapped =
+            refresh || relink || install || (self.source == "Local" && other.source != "Local");
+        if swapped {
             std::mem::swap(self, &mut other);
         }
         if self.path.is_none() {
@@ -168,10 +295,7 @@ impl Model {
             other.alternates.push(other.origin());
         }
         for origin in other.alternates {
-            if origin.url != self.url && !self.alternates.contains(&origin) {
-                self.alternates.push(origin);
-                self.index.take();
-            }
+            self.upsert_origin(origin, !swapped);
         }
     }
 }
@@ -182,7 +306,7 @@ fn architecture(family: &str) -> Option<&str> {
         "SD 1.4" | "SD 1.5" => Some("sd1"),
         "Flux.1 D" | "Flux.1 S" => Some("flux1"),
         "ZImageBase" | "ZImageTurbo" => Some("zimage"),
-        "SD 2.1" | "SD 3.5" | "Qwen" | "Anima" => Some(family),
+        "SD 2.1" | "SD 3.5" | "Qwen" | "Anima" | "Krea 2" => Some(family),
         _ => None,
     }
 }
@@ -190,10 +314,43 @@ fn architecture(family: &str) -> Option<&str> {
 /// Expected file hashes join provider records while filesystem paths prevent
 /// duplicate rows on re-scan. Local display names are never deduplication keys.
 pub fn merge(items: &mut Vec<Model>, incoming: Vec<Model>) {
+    // An explicit match can join an existing local file, a saved listing
+    // and a previous install. Keep the provider's stable ID and attribution.
+    let mut incoming = incoming;
+    for linked in incoming.iter_mut().filter(|m| {
+        SOURCES.contains(&m.source.as_str()) && m.path.is_some() && !m.sha256.is_empty()
+    }) {
+        items.retain(|old| {
+            if old.id() == linked.id() {
+                return true;
+            }
+            if (tensor::supports(&linked.source) && old.sha256 == linked.sha256)
+                || (old.source == "Local" && old.path == linked.path)
+            {
+                if old.source != "Local" && !old.url.is_empty() {
+                    linked.upsert_origin(old.origin(), true);
+                }
+                for origin in &old.alternates {
+                    linked.upsert_origin(origin.clone(), true);
+                }
+                return false;
+            }
+            true
+        });
+    }
     let mut ids = HashMap::with_capacity(items.len() + incoming.len());
     let mut paths = HashMap::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         ids.insert(item.id().to_owned(), idx);
+        if !item.sha256.is_empty() && tensor::supports(&item.source) {
+            ids.insert(item.sha256.clone(), idx);
+            for origin in &item.alternates {
+                if tensor::supports(&origin.source) && valid_model_url(&origin.source, &origin.url)
+                {
+                    ids.insert(origin.url.clone(), idx);
+                }
+            }
+        }
         if let Some(path) = &item.path {
             paths.insert(path.clone(), idx);
         }
@@ -212,6 +369,16 @@ pub fn merge(items: &mut Vec<Model>, incoming: Vec<Model>) {
             if changed && items[idx].source != "Local" {
                 let path = items[idx].path.take().expect("path indexed above");
                 items[idx].modified_ms = None;
+                if tensor::supports(&items[idx].source) {
+                    ids.remove(&items[idx].sha256);
+                    items[idx].sha256.clear();
+                    items[idx].bytes = 0;
+                    // Alternate origins were joined solely by the verified file.
+                    for origin in items[idx].alternates.drain(..) {
+                        ids.remove(&origin.url);
+                    }
+                    items[idx].index.take();
+                }
                 ids.insert(item.id().to_owned(), items.len());
                 paths.insert(path, items.len());
                 items.push(item);

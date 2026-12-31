@@ -11,7 +11,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const BASE: &str = "https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/65a8756144a0356f23191f631b494503b87124b4/v0.1.1";
+const BASE: &str = "https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/658fd098e6e948bfbbe8b416cd96c4d1b3cef92b/v0.2.0";
 
 #[derive(Clone, Copy)]
 struct Artifact {
@@ -24,17 +24,17 @@ struct Artifact {
 
 const WINDOWS: Artifact = Artifact {
     asset: "BopTrainer-Windows-x64.exe.gz",
-    packed: 39966721,
-    sha: "e8314f2bd10f7c853efd0f788bcb9101e8c248091e53bef63851cbbb983bc678",
-    bytes: 138984448,
-    executable: "b40237c8c41cc14a086294d32b0aef0f400f5e0719bd7e483200e564b97c8c80",
+    packed: 28335990,
+    sha: "587cb54146b2d790aba1fc57bc04eb84f0ef773dcfb4c93b1f83eb065d54b52f",
+    bytes: 73690112,
+    executable: "73c85b12b2c3a11995bc4b5a4572ff136c7beb5ba2ec51d477c146a951b064e3",
 };
 const LINUX: Artifact = Artifact {
     asset: "BopTrainer-Linux-x64.gz",
-    packed: 28141413,
-    sha: "f50f4b27c3ca171e08dc925440548ea71b8e77eae92cd690f079ba02f330daa6",
-    bytes: 104027920,
-    executable: "ed7066ddcfc9c427539e37599410a6e83ca0166005583b7bc531562d53b2db59",
+    packed: 20262517,
+    sha: "04b8b86c34f2516edff27b087764fc4141edb750f87d9803e7e4c468c11ca1a4",
+    bytes: 53367416,
+    executable: "93ddb4e4f2f0d7fc00881faf7794afa5ea5c809e80ac80ad9da2f4bb6538ec17",
 };
 const BUILD: Option<Artifact> = if cfg!(all(windows, target_arch = "x86_64")) {
     Some(WINDOWS)
@@ -48,9 +48,23 @@ const BUILD: Option<Artifact> = if cfg!(all(windows, target_arch = "x86_64")) {
     None
 };
 
+/// Upgrade only the exact CPU worker location used by the previous installer.
+/// Keep it available for rollback and respect manual engine selections.
+pub fn previous_managed(root: &Path, path: &Path) -> bool {
+    let Some(build) = BUILD else {
+        return false;
+    };
+    let previous = if build.asset == WINDOWS.asset {
+        "trainer-b40237c8c41cc14a/bop-trainer.exe"
+    } else {
+        "trainer-ed7066ddcfc9c427/bop-trainer"
+    };
+    path == root.join("engines").join(previous)
+}
+
 pub const INFO: &str = match BUILD {
-    Some(a) if a.packed == WINDOWS.packed => "Bop trainer · CPU · 40 MB",
-    Some(_) => "Bop trainer · CPU · 28 MB",
+    Some(a) if a.packed == WINDOWS.packed => "BNO trainer v2 · CPU · 28.3 MB",
+    Some(_) => "BNO trainer v2 · CPU · 20.3 MB",
     None => "",
 };
 
@@ -102,7 +116,7 @@ fn unpack(archive: impl Read, dir: &Path, build: Artifact, cancel: &AtomicBool) 
     }
     file.as_file().sync_all()?;
     ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
-    let path = dir.join(format!("bop-trainer{}", std::env::consts::EXE_SUFFIX));
+    let path = dir.join(format!("bop-trainer-v2{}", std::env::consts::EXE_SUFFIX));
     file.persist_noclobber(&path)?;
     Ok(path)
 }
@@ -116,7 +130,7 @@ pub fn install(
     ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
     let dir = root.join(format!("trainer-{}", &b.executable[..16]));
     fs::create_dir_all(&dir)?;
-    let old = dir.join(format!("bop-trainer{}", std::env::consts::EXE_SUFFIX));
+    let old = dir.join(format!("bop-trainer-v2{}", std::env::consts::EXE_SUFFIX));
     if old.try_exists()? {
         ensure!(
             old.symlink_metadata()?.is_file(),

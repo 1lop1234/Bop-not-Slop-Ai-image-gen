@@ -1,4 +1,4 @@
-use super::{Kind, Model, merge};
+use super::{Kind, Model, merge, tensor};
 use std::{io::Read, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +14,7 @@ fn provider(source: &str) -> Result<&'static str> {
     match source {
         "Civitai" => Ok("civitai.com"),
         "Civitai.red" => Ok("civitai.red"),
-        _ => bail!("This provider supports web search and local import only."),
+        _ => bail!("Direct downloads require a supported Civitai provider."),
     }
 }
 
@@ -31,11 +31,68 @@ pub fn search_url(source: &str, query: &str) -> Result<String> {
     Ok(url.into())
 }
 
-fn permitted_url(url: &Url) -> bool {
+fn clean_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+fn plain_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|v| v.is_ascii_digit())
+        && value.parse::<u64>().is_ok_and(|v| v > 0)
+}
+
+/// Only generated HTTPS links to the correct platform can be opened, even if
+/// an old on-disk catalog contains a foreign host, credentials or query.
+pub fn valid_model_url(source: &str, value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    let Ok(host) = provider(source).or_else(|_| tensor::host(source)) else {
+        return false;
+    };
+    clean_url(&url)
+        && url.host_str() == Some(host)
+        && url.as_str() == value
+        && url.path().strip_prefix("/models/").is_some_and(plain_id)
+        && url.query().is_none_or(|q| {
+            !tensor::supports(source) && q.strip_prefix("modelVersionId=").is_some_and(plain_id)
+        })
+}
+
+pub fn valid_preview_url(source: &str, value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if !clean_url(&url) || url.query().is_some() || url.as_str() != value || value.len() > 1024 {
+        return false;
+    }
+    let path = url.path();
+    if ![".png", ".webp", ".jpg", ".jpeg"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+        || !path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_./=".contains(&c))
+    {
+        return false;
+    }
+    if tensor::supports(source) {
+        return url.host_str() == Some("image.tensorartassets.com")
+            && path.starts_with("/model_showcase/");
+    }
+    provider(source).is_ok()
+        && matches!(
+            url.host_str(),
+            Some("image.civitai.com" | "image.civitai.red")
+        )
+}
+
+fn permitted_url(url: &Url) -> bool {
+    clean_url(url)
         && url.host_str().is_some_and(|host| {
             matches!(
                 host,
@@ -45,6 +102,8 @@ fn permitted_url(url: &Url) -> bool {
                     | "image.civitai.com"
                     | "image.civitai.red"
             ) || host.ends_with(".r2.cloudflarestorage.com")
+                || (host == "blobs-b2.civitai.com"
+                    && url.path().starts_with("/file/blobs-managed-public/"))
         })
 }
 
@@ -59,7 +118,11 @@ pub(super) fn request(url: Url, token: Option<&str>) -> Result<RequestBuilder> {
             .timeout(Duration::from_secs(45))
             .https_only(true)
             .referer(false)
-            .user_agent("BopNotSlop/0.1 (https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen)")
+            .user_agent(concat!(
+                "BopNotSlop/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen)"
+            ))
             .redirect(Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !permitted_url(attempt.url()) {
                     return attempt.error("Unrecognized delivery host or too many redirects.");
@@ -69,8 +132,13 @@ pub(super) fn request(url: Url, token: Option<&str>) -> Result<RequestBuilder> {
             .build()?;
         let _ = CLIENT.set(client);
     }
+    let authenticated = matches!(url.host_str(), Some("civitai.com" | "civitai.red"));
     let mut req = CLIENT.get().expect("initialized above").get(url);
     if let Some(secret) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        ensure!(
+            authenticated,
+            "Authentication is only available for Civitai."
+        );
         req = req.bearer_auth(secret);
     }
     Ok(req)
@@ -91,7 +159,7 @@ pub(super) fn send(req: RequestBuilder) -> Result<Response> {
     }
 }
 
-fn read_limited(response: Response, max_bytes: u64) -> Result<Vec<u8>> {
+pub(super) fn read_limited(response: Response, max_bytes: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     response.take(max_bytes + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -102,15 +170,24 @@ fn read_limited(response: Response, max_bytes: u64) -> Result<Vec<u8>> {
 }
 
 pub fn preview(model: &Model) -> Result<Vec<u8>> {
-    let url = Url::parse(&model.preview.replace("/original=true/", "/width=512/"))?;
     ensure!(
-        matches!(
-            url.host_str(),
-            Some("image.civitai.com" | "image.civitai.red")
-        ),
-        "Unsupported preview host."
+        valid_preview_url(&model.source, &model.preview),
+        "Unsupported preview host or path."
     );
-    let response = send(request(url, None)?)?;
+    let req = if tensor::supports(&model.source) {
+        // Exact 480px srcset variant advertised by the provider. Fetching
+        // original covers wastes bandwidth and can exceed our pixel budget.
+        let url = Url::parse(&model.preview.replacen(
+            "/model_showcase/",
+            "/cdn-cgi/image/anim=false,plain=false,w=480,q=85/model_showcase/",
+            1,
+        ))?;
+        tensor::public_request(url)?
+    } else {
+        let url = Url::parse(&model.preview.replace("/original=true/", "/width=512/"))?;
+        request(url, None)?
+    };
+    let response = send(req.timeout(Duration::from_secs(12)))?;
     let data = read_limited(response, 5 * 1024 * 1024)?;
     let (w, h) = image::ImageReader::new(std::io::Cursor::new(&data))
         .with_guessed_format()?
@@ -162,6 +239,104 @@ pub fn search(
     kind: Kind,
     token: Option<&str>,
 ) -> Result<Vec<Model>> {
+    if tensor::supports(source) {
+        return tensor::feed(source, query, family, kind);
+    }
+    civitai(source, query, family, kind, token, false, ("", ""))
+}
+
+/// One representative version per model. Preserve the exact service ordering
+/// rather than treating counts from different platforms as comparable.
+pub fn popular(source: &str, family: &str, kind: Kind, token: Option<&str>) -> Result<Vec<Model>> {
+    if tensor::supports(source) {
+        return tensor::feed(source, "", family, kind);
+    }
+    civitai(source, "", family, kind, token, true, ("", ""))
+}
+
+/// Explicit searches only. A platform can accept one tag at a time.
+/// BNO checks all inclusion and exclusion conditions on each returned card.
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+pub struct Refinements {
+    pub creator: String,
+    pub tags: Vec<String>,
+    pub any: bool,
+}
+
+impl Refinements {
+    pub(super) fn seeds(&self, query: &str) -> Vec<&str> {
+        if query.trim().starts_with('#')
+            || self.tags.is_empty()
+            || (self.any && self.tags.len() > 4)
+        {
+            vec![""]
+        } else {
+            self.tags
+                .iter()
+                .take(if self.any { 4 } else { 1 })
+                .map(String::as_str)
+                .collect()
+        }
+    }
+
+    pub fn request(
+        &self,
+        source: &str,
+        query: &str,
+        family: &str,
+        kind: Kind,
+        token: Option<&str>,
+    ) -> Result<Vec<Model>> {
+        if tensor::supports(source) {
+            return tensor::feed(source, query, family, kind);
+        }
+        let mut results = vec![];
+        for tag in self.seeds(query) {
+            let hits = civitai(
+                source,
+                query,
+                family,
+                kind,
+                token,
+                false,
+                (&self.creator, tag),
+            )?;
+            merge(&mut results, hits);
+        }
+        Ok(results)
+    }
+}
+
+fn civitai(
+    source: &str,
+    query: &str,
+    family: &str,
+    kind: Kind,
+    token: Option<&str>,
+    popular: bool,
+    filters: (&str, &str),
+) -> Result<Vec<Model>> {
+    let url = catalog_url(source, query, family, kind, popular, filters)?;
+    let response = send(request(url, token)?)?;
+    let body = read_limited(response, 16 * 1024 * 1024)?;
+    let value: Value =
+        serde_json::from_slice(&body).context("Expected model metadata. Check provider access.")?;
+    let models = parse(source, &value, family)?;
+    if popular {
+        Ok(representatives(models))
+    } else {
+        Ok(models)
+    }
+}
+
+pub(super) fn catalog_url(
+    source: &str,
+    query: &str,
+    family: &str,
+    kind: Kind,
+    popular: bool,
+    filters: (&str, &str),
+) -> Result<Url> {
     let host = provider(source)?;
     let mut url = Url::parse(&format!("https://{host}/api/v1/models"))?;
     {
@@ -184,13 +359,38 @@ pub fn search(
         } else if !term.is_empty() {
             params.append_pair("query", term);
         }
+        let (creator, tag) = filters;
+        if !creator.is_empty() && !term.starts_with('@') {
+            params.append_pair("username", creator);
+        }
+        if !tag.is_empty() && !term.starts_with('#') {
+            params.append_pair("tag", tag);
+        }
+        if popular {
+            params.append_pair("sort", "Most Downloaded");
+            params.append_pair("period", "Month");
+        }
         params.append_pair("nsfw", "false");
     }
-    let response = send(request(url, token)?)?;
-    let body = read_limited(response, 16 * 1024 * 1024)?;
-    let value: Value =
-        serde_json::from_slice(&body).context("Expected model metadata. Check provider access.")?;
-    parse(source, &value, family)
+    Ok(url)
+}
+
+pub(super) fn representatives(models: Vec<Model>) -> Vec<Model> {
+    let mut chosen = Vec::<Model>::new();
+    let mut indices = std::collections::HashMap::<String, usize>::new();
+    for model in models {
+        let id = model.url.split('?').next().unwrap_or_default();
+        if let Some(&idx) = indices.get(id) {
+            let score = |m: &Model| (m.installable(), !m.preview.is_empty());
+            if score(&model) > score(&chosen[idx]) {
+                chosen[idx] = model;
+            }
+        } else {
+            indices.insert(id.to_owned(), chosen.len());
+            chosen.push(model);
+        }
+    }
+    chosen
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -235,7 +435,7 @@ pub(super) fn parse(source: &str, value: &Value, family: &str) -> Result<Vec<Mod
         .as_array()
         .context("Missing provider catalog.")?
     {
-        let Some(id) = item["id"].as_u64() else {
+        let Some(id) = item["id"].as_u64().filter(|id| *id > 0) else {
             continue;
         };
         if item["nsfw"] == true || item["minor"] == true {
@@ -247,10 +447,13 @@ pub(super) fn parse(source: &str, value: &Value, family: &str) -> Result<Vec<Mod
             _ => continue,
         };
         for v in item["modelVersions"].as_array().into_iter().flatten() {
-            let Some(version) = v["id"].as_u64() else {
+            let Some(version) = v["id"].as_u64().filter(|id| *id > 0) else {
                 continue;
             };
-            if !matches!(family, "" | "All" | "Any") && v["baseModel"] != family {
+            if v["minor"] == true
+                || v["nsfw"] == true
+                || !matches!(family, "" | "All" | "Any") && v["baseModel"] != family
+            {
                 continue;
             }
             let file = v["files"]
@@ -274,6 +477,8 @@ pub(super) fn parse(source: &str, value: &Value, family: &str) -> Result<Vec<Mod
                 published: text(&v["publishedAt"]),
                 url: format!("https://{host}/models/{id}?modelVersionId={version}"),
                 license: terms(item),
+                downloads: item["stats"]["downloadCount"].as_u64().unwrap_or_default(),
+                likes: item["stats"]["thumbsUpCount"].as_u64().unwrap_or_default(),
                 tags: strings(&item["tags"]),
                 triggers: strings(&v["trainedWords"]),
                 kind,
@@ -283,8 +488,10 @@ pub(super) fn parse(source: &str, value: &Value, family: &str) -> Result<Vec<Mod
                     .flatten()
                     .find_map(|img| {
                         (img["type"] == "image" && img["nsfwLevel"] == 1 && img["minor"] != true)
-                            .then(|| img["url"].as_str().map(str::to_owned))
+                            .then(|| img["url"].as_str())
                             .flatten()
+                            .filter(|value| valid_preview_url(source, value))
+                            .map(str::to_owned)
                     })
                     .unwrap_or_default(),
                 ..Model::default()

@@ -1,4 +1,5 @@
 //! A portable subset of a render. Never interpret imported strings as file paths.
+pub mod png;
 use crate::{
     catalog::{Kind, Model},
     generation::{self, Generation, Lora},
@@ -57,7 +58,7 @@ impl Weight {
         );
         let mut found = models
             .iter()
-            .filter(|m| (m.kind == Kind::Lora) == lora)
+            .filter(|m| m.kind == if lora { Kind::Lora } else { Kind::Checkpoint })
             .filter_map(|m| {
                 let p = m.path.as_ref()?;
                 let yes = if let Some(h) = &self.sha256 {
@@ -101,7 +102,8 @@ impl Recipe {
                 .map(|l| Ok((Weight::describe(&l.path, models)?, l.weight)))
                 .collect::<Result<_>>()?,
             needs_source: g.init.is_some(),
-            needs_components: g.split_model
+            needs_components: g.effects.enhanced()
+                || g.split_model
                 || g.vae.is_some()
                 || g.clip_l.is_some()
                 || g.clip_g.is_some()
@@ -150,7 +152,7 @@ impl Recipe {
             note.push_str(" Reattach your source and mask.");
         }
         if self.needs_components {
-            note.push_str(" Reattach your separate encoder or VAE files.");
+            note.push_str(" Review separate encoders, VAE and refinement settings.");
         }
         if self.renderer != generation::RELEASE {
             note.push_str(" Renderer version differs.");

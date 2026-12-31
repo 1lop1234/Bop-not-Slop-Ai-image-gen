@@ -1,4 +1,4 @@
-BOP NOT SLOP    /    0.1.1 PREVIEW
+BOP NOT SLOP    /    0.2.0
 
 Download BopNotSlop.exe and open it. The studio installs the renderer
 and trainer automatically. The Windows build is an unsigned preview.
@@ -24,6 +24,9 @@ Choose Discover, select a base family and look up a model. Review the
 creator's terms and choose Install. Once it is verified, select Use in
 Create. Some files require an API key or are not available for download.
 Use a compatible standard checkpoint for LoRAs. SDXS is for quick drafts.
+
+Use Export in Create or Export image in History to save PNG, lossless
+WebP, JPEG, TIFF or BMP. PNG with settings shares the prompt.
 
 For training
 

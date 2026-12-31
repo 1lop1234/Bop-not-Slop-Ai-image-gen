@@ -1,7 +1,10 @@
 //! Rust adapter for stable-diffusion.cpp. Every run owns a private working
 //! directory and is committed only after the output has been decoded.
 mod detection;
+mod effects;
 mod installer;
+pub use effects::{CONTROL_TYPES, Effects, PromptRegion, UPSCALERS, render};
+pub mod persistent;
 pub use detection::{Detection, detector};
 
 use anyhow::{Context, Result, ensure};
@@ -14,7 +17,10 @@ use std::{
 };
 use tempfile::{TempDir, TempPath};
 
-pub use installer::{Engine, Starter, engines, install_engine, install_weight, starter_weights};
+pub use installer::{
+    Engine, Starter, canny_weight, engines, esrgan_weight, install_engine, install_weight,
+    lcm_weight, lcm_weights, starter_weights,
+};
 pub const RELEASE: &str = "master-1352-400a530";
 pub const SAMPLERS: &[&str] = &[
     "auto",
@@ -93,6 +99,7 @@ pub struct Generation {
     pub llm: Option<PathBuf>,
     pub split_model: bool,
     pub cache: String,
+    pub effects: Effects,
 }
 
 impl Default for Generation {
@@ -123,6 +130,7 @@ impl Default for Generation {
             llm: None,
             split_model: false,
             cache: "off".into(),
+            effects: Effects::default(),
         }
     }
 }
@@ -238,12 +246,17 @@ impl Generation {
         self.t5xxl = None;
         self.llm = None;
         self.loras.clear();
+        self.effects = Effects::default();
     }
 
     /// Validate recipe values separately from the file checks in prepare().
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.prompt.trim().is_empty(), "Describe the image first");
-        for text in [&self.prompt, &self.negative] {
+        self.effects.validate(self)?;
+        for text in [&self.prompt, &self.negative, &self.effects.detail_prompt]
+            .into_iter()
+            .chain(self.effects.regions.iter().map(|r| &r.prompt))
+        {
             ensure!(
                 text.len() <= 65_536 && !text.contains('\0'),
                 "Invalid or excessively long prompt"
@@ -380,6 +393,7 @@ impl Generation {
             }
         }
 
+        self.effects.add_args(&mut command, self)?;
         let mut prompt = self.prompt.clone();
         if self.loras.iter().any(|l| l.weight != 0.0) {
             command.args(["--lora-model-dir", "."]);
@@ -445,7 +459,7 @@ impl Generation {
             command,
             work,
             output,
-            dimensions: (self.width, self.height),
+            dimensions: self.effects.render_size(self),
             region: self.init.clone().zip(self.mask.clone()),
         })
     }

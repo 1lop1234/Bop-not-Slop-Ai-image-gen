@@ -1,16 +1,27 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod app;
+mod captions;
 mod discover;
+mod fox;
+pub mod icons;
+mod live;
+mod presets;
+mod setup_ui;
 mod sky;
 mod studio;
+mod train_ui;
 mod ui;
+mod window;
 use eframe::egui;
 use std::sync::Arc;
 
 fn main() {
+    if bop_not_slop::generation::persistent::worker_entry() {
+        return;
+    }
     if let Err(e) = start() {
         rfd::MessageDialog::new()
-            .set_title("Bop Not Slop")
+            .set_title("Bop not Slop")
             .set_level(rfd::MessageLevel::Error)
             .set_description(format!("Could not start Bop Not Slop. {e}"))
             .show();
@@ -19,37 +30,16 @@ fn main() {
 }
 fn start() -> eframe::Result<()> {
     let t = std::time::Instant::now();
-    let mut icon = Vec::new();
-    for y in -48..48i32 {
-        for x in -48..48i32 {
-            let (x, y) = (x as f32, y as f32);
-            let r = x.hypot(y);
-            let a = ((x + y) * 0.8).hypot((x - y) * 1.8);
-            let b = ((x - y) * 0.8).hypot((x + y) * 1.8);
-            icon.extend(if r > 47. {
-                [0, 0, 0, 0]
-            } else if r < 7. {
-                [247, 251, 255, 255]
-            } else if (a - 41.).abs() < 2.5 || (b - 41.).abs() < 2.5 {
-                [133, 217, 255, 255]
-            } else {
-                [9, 24, 47, 255]
-            });
-        }
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_inner_size([1360., 850.])
             .with_min_inner_size([900., 620.])
-            .with_icon(Arc::new(egui::IconData {
-                width: 96,
-                height: 96,
-                rgba: icon,
-            })),
+            .with_icon(Arc::new(fox::icon())),
         ..Default::default()
     };
     eframe::run_native(
-        "Bop Not Slop",
+        "Bop not Slop",
         options,
         Box::new(move |cc| {
             let root = directories::ProjectDirs::from("studio", "BopNotSlop", "Bop Not Slop")

@@ -289,3 +289,58 @@ pub(super) fn install_with(
     progress(done, model.bytes);
     Ok(installed)
 }
+
+/// Verify an already authorized file in place. Only a version-specific model
+/// hash can attach a file to a listing. A filename or matching size alone
+/// never suffices. No local name or bytes are sent to the provider.
+pub fn attach_file(model: &Model, path: &Path) -> Result<Model> {
+    ensure!(
+        super::valid_model_url(&model.source, &model.url) && model.kind != super::Kind::Other,
+        "Select a provider model."
+    );
+    ensure!(
+        path.to_str().is_some()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+            && path.symlink_metadata()?.is_file(),
+        "Choose a regular .safetensors file."
+    );
+    let path = path.canonicalize()?;
+    let mut file = File::open(&path)?;
+    let bytes = file.metadata()?.len();
+    ensure!(
+        (10..=128 * 1024 * 1024 * 1024).contains(&bytes),
+        "Unexpected file size."
+    );
+    let modified = super::local::modified_ms(&file);
+    let hashes = if super::tensor::supports(&model.source) {
+        super::tensor::details(model, bytes)?
+    } else {
+        ensure!(
+            bytes == model.bytes && model.sha256.len() == 64,
+            "No matching provider size or SHA-256. Check the version or import the file separately."
+        );
+        vec![model.sha256.to_ascii_lowercase()]
+    };
+    let hash = hash_prefix(&mut file, bytes, &AtomicBool::new(false))?;
+    let digest = format!("{:x}", hash.finalize());
+    ensure!(
+        hashes.contains(&digest),
+        "SHA-256 mismatch. Check that the file matches this model version."
+    );
+    ensure!(
+        inspect(&mut file, bytes)?.0 == model.kind,
+        "Unexpected model type."
+    );
+    ensure!(
+        super::local::modified_ms(&file) == modified && file.metadata()?.len() == bytes,
+        "File changed during verification."
+    );
+    let mut result = model.clone();
+    result.modified_ms = modified;
+    result.bytes = bytes;
+    result.sha256 = digest;
+    result.path = Some(path);
+    Ok(result)
+}

@@ -4,7 +4,7 @@
 
 ## First launch
 
-Open the downloaded file with an internet connection. The window opens before background setup starts. **Queue** shows progress and has a Retry action. On Windows x64 the two downloads usually total 61 to 64 MB. Allow extra space for unpacking and for a CPU renderer if the Vulkan device check fails. Choose the larger CUDA renderer separately in **Setup** if needed.
+Open the downloaded file with an internet connection. The window opens before background setup starts. **Queue** shows progress and has a Retry action. The studio shows download sizes in Setup. Allow extra space for unpacking and for a CPU renderer if the Vulkan device check fails. Choose the larger CUDA renderer separately in **Setup** if needed.
 
 The studio downloads a pinned [renderer](GENERATION.md) and [trainer](TRAINING.md) and checks each download against the expected size and SHA-256. The Bop trainer is also checked after decompression. The setup jobs run under your user account. The app stores installed components under its data folder and remembers their paths. Select **Setup → Show data folder** to see this folder. Opening the app again reuses your selections. It will not automatically run a trainer just because it is next to the app.
 
@@ -20,11 +20,15 @@ From 0.1.1, the studio asks [GitHub for the latest release](https://github.com/1
 
 Use **Setup → Check now** at any time. Clear **Check for updates daily** to disable automatic checks. A banner links to the official release page when a newer stable version is available. Finish any work, close the studio and replace its executable to install it. A check never replaces programs, updates model files or restarts a running job.
 
-## Version 0.1.1 files
+### Upgrading from 0.1.1
 
-- [Checksums](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/blob/downloads/v0.1.1/SHA256SUMS.txt)
-- [Platform notices and versioned downloads](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.1.1)
-- [Corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.1.1/trainer-source.tar.gz) and [worker licenses](trainer-licenses/README.md)
+Open **Setup → Check now** or wait for the daily check. Follow the release link, download the correct app, quit the old version and replace it. Keep your existing data folder. Version 0.2.0 automatically queues trainer v2 once if it recognizes the managed 0.1.1 CPU trainer. The old trainer remains selected until the new worker passes both checksums. If the download fails, use **Queue → Retry**. A manually configured trainer outside the old managed path stays selected.
+
+## Version 0.2.0 files
+
+- [Checksums](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/blob/downloads/v0.2.0/SHA256SUMS.txt)
+- [Platform notices and versioned downloads](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.2.0)
+- [Corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.2.0/trainer-source.tar.gz) and [worker licenses](trainer-licenses/README.md)
 
 ## Maintainer checklist
 

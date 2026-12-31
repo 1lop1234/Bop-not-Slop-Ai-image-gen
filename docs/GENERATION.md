@@ -1,12 +1,55 @@
 # Local rendering and refinement
 
-The Rust desktop app prepares an isolated job directory, constructs an argument list, monitors sampling and verifies the resulting PNG. The optional native renderer is [stable-diffusion.cpp at 400a530](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1352-400a530), an MIT licensed C++ renderer built on GGML. The app uses the local CLI, without a server or Python. Model inference takes place in that process. A new process for each job puts a fixed cost on repeated generations and frees its device memory on exit.
+The Rust desktop app prepares an isolated job directory, constructs an argument list, monitors sampling and verifies the resulting PNG. The optional native renderer is [stable-diffusion.cpp at 400a530](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1352-400a530), an MIT licensed C++ renderer built on GGML. Inference runs locally in a separate process. It requires no Python environment or server.
+
+## Live Canvas and repeat renders
+
+Enable **Live Canvas** in Create to try prompt changes. After a 450 ms pause, BNO starts a temporary draft and discards outdated results. Drafts stay out of History. **Generate final** uses the full settings and stops previewing. Standard previews use up to eight steps at up to 448 pixels on the longer side. SDXS uses a single step at up to 512 pixels. Image edits, split models and unsupported combinations keep their normal manual controls.
+
+For supported standard checkpoints, **Draft**, **Balanced** and **Studio** set 12, 24 and 32 steps. Presets keep the selected model and adapters. More steps take longer and do not guarantee a better result.
+
+Compatible managed CPU and Vulkan installs on Windows and Linux x64 can keep a model loaded between text prompts. The worker expires after 90 seconds idle. Changing a model, adapter or backend can force a reload. Custom engines, CUDA, low memory mode and image edits use the CLI path. Set <code>BNO_DISABLE_WARM_RENDER=1</code> before starting BNO to compare with the CLI.
+
+### Accelerated previews
+
+On a standard SD 1.5 or SDXL checkpoint, **Live Canvas** offers a family specific [LCM adapter](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/docs/models/lcm.md). Review the [SD 1.5](https://huggingface.co/latent-consistency/lcm-lora-sdv1-5/tree/cf2fced511dbe7e26c8d1d397e728fbab875db4b) or [SDXL](https://huggingface.co/latent-consistency/lcm-lora-sdxl/tree/a18548dd4956b174ec5b0d78d340c8dae0a129cd) terms before downloading. The files are 135 MB and 394 MB respectively. After installation, turn Live Canvas back on and select **LCM · 4 steps**. The preview uses the selected model and LoRAs, adds the acceleration adapter at weight 1 and samples at guidance 1. This can change composition, negative prompt response and detail. The final render retains your original settings. The additional adapter requires an available LoRA slot.
+
+## Finishing controls
+
+For standard SD checkpoints the [pinned renderer](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/src/model/integrations/sd.cpp) rounds image dimensions to 64 pixel increments. When you enter or import different dimensions, **Canvas → Fit** shows the nearest supported size. Select Fit to apply it. Compatible settings stay intact and custom engines retain manual control.
+
+Open a section in the right panel of **Create**, then switch on the desired operation. Hover or focus controls for guidance. These controls default to off. The maximum final width and height are 4096 pixels. Budget extra time and memory for each pass.
+
+* **ControlNet** accepts a compatible local SD 1.5 or SDXL SafeTensors network and a prepared control image. For example, supply an edge map for Canny or a pose map for OpenPose. The guide type selects the mode on SDXL Union networks. A specialized network uses its own mode. Match your network to the checkpoint and reselect it if you change families. ControlNet pauses Live Canvas and uses the CLI. For SD 1.5, **Get** offers the [converted Canny weights](https://huggingface.co/comfyanonymous/ControlNet-v1-1_fp16_safetensors/blob/ab830a51c5c573a5b85bfdbaa3ae0ab7e1baf5f7/control_v11p_sd15_canny_fp16.safetensors) after you choose Canny. Review [the original model terms](https://huggingface.co/lllyasviel/control_v11p_sd15_canny) and the conversion page. The original Diffusers tensor names are incompatible with this renderer.
+* **High resolution** enlarges a standard SD latent image and samples again before decoding. Adjust the scale, second pass steps and denoising strength separately. The engine receives explicit dimensions rounded up to a multiple of 64.
+* **Regional prompts** lets you draw up to four boxes and write a prompt for each. Clear a source mask first. Each box adds a masked pass after high resolution sampling and before automatic detail. Later boxes can repaint earlier ones where they overlap.
+* **Auto detail** runs one local face or hand detector after rendering, then refines the detected boxes with an inward feathered mask. Select a converted detector in Setup or choose a trusted local SafeTensors detector. The optional region prompt applies to all boxes. If none match, the render stays unchanged. Clear manual masks and rectangles before enabling automatic refinement.
+* **Upscale** enlarges the image after any detail pass. Lanczos uses local resampling. ESRGAN requires a SafeTensors upscaler matching the selected 2× or 4× factor. The optional [RealESRGAN x4plus](https://huggingface.co/Comfy-Org/Real-ESRGAN/tree/5fd49b7b278836f48af63ecd314d0f98ab336105) download is about 67 MB. Review its terms, download, then select **Use RealESRGAN**. The model runs in a separate local upscaling pass.
+* **History → Compare with original** shows the image from before regional prompts, automatic detail or upscaling alongside the result. The original is saved next to the result as a separate PNG when one of these operations modifies the image. Opening a branch restores the local settings. Portable recipes exclude local asset paths.
+
+## Export an image
+
+Choose **Export** under the result in Create or **Export image** in History. Pick a format and save a separate file. Conversion runs in the background. Standard exports omit generation settings and keep the original PNG in History.
+
+| Format | Use |
+| --- | --- |
+| PNG | Lossless image with transparency |
+| WebP | Lossless web image with transparency |
+| JPEG | Smaller, lossy file. Set JPEG quality before clicking JPEG. The studio remembers your choice. The default is 92. Transparent areas become white. |
+| TIFF | Lossless file for editing |
+| BMP | Uncompressed bitmap |
+
+## PNG settings
+
+Drop a PNG onto Create. If BNO finds supported metadata, select **Restore PNG settings** to apply it. **Open recipe** accepts a BNO JSON file or a PNG with a BNO recipe or common Forge and AUTOMATIC1111 parameters. Match the checkpoint and LoRAs in your local Library first. Selecting an imported recipe never starts a render. **History → Undo restore** returns to the previous settings.
+
+**History → Export image** keeps generation settings private. **PNG with settings** embeds prompts, seed, dimensions, sampling settings, model filenames, available model hashes and LoRA strengths. Anyone with that file can read those details. Recipes omit directory paths, credentials, source images and masks. Recreate finishing passes and supply additional model components separately. Keep a local History entry to restore more settings. Forge extension parameters may be unsupported.
 
 ## First image
 
 1. Let the studio set up its renderer or select another backend in Setup. Choose CPU for compatibility testing on x64. On a multi-GPU system, leave the backend set to auto unless you know the corresponding device names.
-2. Choose your own compatible checkpoint or review the [SDXS model card](https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF) and terms before downloading the optional 683 MB draft model. The card declares OpenRAIL++. Use SDXS with one step, CFG 1, automatic sampling and a 512 × 512 canvas. Its tiny architecture favors drafts. Use a matching standard SD checkpoint for typical artist LoRAs and image editing.
-3. In Create, enter a prompt and generate. A completed PNG has no embedded prompt or private filesystem paths. Keep your project history for the settings.
+2. Choose your own compatible checkpoint or review the [SDXS model card](https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF) and terms before downloading the optional 683 MB draft model. The card declares OpenRAIL++. Use SDXS with one step, CFG 1, automatic sampling and a 512 × 512 canvas. Its tiny architecture favors drafts. Use a matching standard SD checkpoint for typical artist LoRAs and image editing. When you switch away from SDXS with its default sampling settings, BNO switches to 24 steps and standard guidance.
+3. In Create, enter a prompt and generate. By default a completed PNG has no embedded prompt or private filesystem paths. Keep your project history for the settings.
 4. To adapt an image, select a source image and a mask matching either the source dimensions or the output canvas. White requests changes and black protects the original. Gray feathers the transition. For matching canvas dimensions, the adapter restores protected pixels after decoding so even VAE reconstruction cannot alter those areas. Changing the canvas size resizes the source.
 5. Optionally select a [preconverted ADetailer YOLOv8 detection model](https://huggingface.co/exe-ai-harness/adetailer-yolov8-safetensors), available for faces or hands. These optional files are labeled AGPL-3.0. The app runs a fixed local detector program on CPU and imports up to 32 editable boxes. No matches is a valid result. This implementation uses boxes, without segmentation or automatic cropping. Only use weights whose terms you accept.
 
@@ -52,4 +95,4 @@ Three sequential Linux CPU runs of the pinned CLI on an AMD EPYC 9V74 host with 
 
 The local SD 1.5 smoke test used a 128 × 128 canvas and two steps to exercise the integration, with no subjective quality assessment. The Civitai adapter changed the output at a fixed seed. The engine reported applying 216 adapter tensors in the text encoder and 576 in the diffusion model. A masked image pass changed pixels on the selected side and preserved every pixel on the protected side. YOLOv8n found a face in a generated adult portrait and returned no boxes for the landscape test. Both detector downloads passed verification. The hand detector ran on the same landscape and returned no boxes. Positive hand detection, detector accuracy, SDXL generation and accelerated GPU paths remain unmeasured.
 
-With Rust 1.95.0 on Linux x64, the scoped generation test suite passed all 15 tests including five opt-in integration tests. The offline subset passed all 10 tests. The setup artifacts, test models and sample images are external to this repository.
+The 0.2 development checks used the pinned Linux x64 CPU renderer. A four-step 128 × 128 SD 1.5 LCM run applied all 834 adapter tensors. A separate two-step render ran one more step at 192 × 192. ControlNet loaded all 340 tensors from the pinned SD 1.5 Canny conversion and produced a 128 × 128 image. RealESRGAN x4plus enlarged a 128 × 128 image to 512 × 512. The Rust integration test `face_after_render_and_preserve_original` ran a 256 × 256 SD 1.5 image edit from the portrait fixture, detected a face and ran a masked refinement. It verified an unchanged corner and a changed result alongside a separate original. Other checks exercised legacy jobs, cancellation, family conflicts, output limits, control arguments, local resampling and preview isolation. The tests measure functional behavior. SDXL LCM, GPU timing and visual quality still require evaluation. Test weights and images remain outside the repository.

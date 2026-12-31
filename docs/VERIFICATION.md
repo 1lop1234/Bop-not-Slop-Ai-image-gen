@@ -2,6 +2,49 @@
 
 These results are from a shared Debian 13 x64 environment with a four CPU quota and 16 GiB memory limit. Other compiles and inference jobs ran concurrently. Times can vary substantially. The test machine had no GPU available for native performance measurements.
 
+## 0.2.0 release
+
+Using Rust 1.95.0, the Linux default suite passed 133 tests. Formatting and Clippy with warnings denied passed. The headless desktop check rendered the seven workspaces and a training review at 1360 × 850 and 900 × 620. These tests do not measure native Windows display behavior.
+
+- **Export** opened the format menu for both Create and History. With [image 0.25.10](https://docs.rs/image/0.25.10/image/), PNG, lossless WebP, TIFF and BMP exports round tripped an RGBA image byte for byte after decoding. The files omitted the embedded test prompt. JPEG quality settings changed the output and fully transparent pixels became white. Rejected exports left existing files intact.
+- **Upgrade** loaded an earlier workspace format, preserved the prompt, favorites and training settings, and scheduled one v2 upgrade for a managed 0.1.1 trainer. The corresponding test with a custom path scheduled no trainer replacement.
+- **First setup** downloaded the published renderer and trainer on Linux, verified the v2 worker and reopened with the same paths and no duplicate install jobs. Both compressed worker downloads and the [corresponding source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.2.0/trainer-source.tar.gz) matched local SHA-256 checksums. The Windows build was cross compiled. It still needs a native runtime check.
+
+## 0.2.0 development checks with trainer v2
+
+Local Linux checks used Rust 1.95.0 with locked dependencies. The v2 CPU tests explicitly selected the development worker. These tests preceded the 0.2.0 release builds.
+
+| Check | Observation |
+| --- | --- |
+| Desktop | Both default and optimized profiles passed 128 tests with 27 opt-in cases excluded from each default run. Formatting, Clippy with warnings denied, and an optimized all-target check for Windows GNU x64 passed. |
+| Window | Headless tests exercised drag, double click, window commands, resize and navigation hit targets. Rendered seven workspaces at 1360 × 850 and 900 × 620, plus a synthetic training project with checkpoint comparisons and a live catalog with 79 listings at both sizes. No native Windows session was available. |
+| Catalog | Live requests loaded Civitai, Civitai.red, Tensor.Art and TensorHub with a cover from each. This samples the provider routes and cannot guarantee every historical URL. |
+| Captions and settings | The local SmolVLM CPU engine produced a description. An opt-in BNO PNG export and import preserved the original pixels and recovered a Unicode prompt. |
+| Rendering | Linux CPU runs covered a four step SD 1.5 LCM preview, a 128 to 192 pixel high resolution pass, ControlNet with a prepared Canny guide, automatic face refinement and ESRGAN enlargement from 128 to 512 pixels. A separate two region test preserved every pixel between the two boxes. |
+| Training and resume | The three step SD 1.5 run used a 192 pixel budget, aspect buckets, masks and rank 4. On resume from step two, v2 restored FP32 weights and AdamW moments, reused all three latents and both prompt embeddings and matched all 384 final tensors byte for byte. All 128 up projections had nonzero updates. |
+| Training and rendering | A separate three step run at 128 pixels took 98.43 s with stock Candle and 51.43 s with selective gradients. The new LoRA changed the fixed seed render and protected pixels survived a masked edit. Worker build settings and host load differed. See [worker measurements and limits](ENGINE.md#evidence-and-limits). |
+
+These small tests check behavior. They do not predict gains on a particular PC or establish image quality. GPU execution, Windows runtime, SDXL and SD 2.1 training remain unverified.
+
+## Earlier 0.2.0 development checks
+
+At the time of these earlier tests the public download and trainer pins were at 0.1.1. These are results from local development builds using Rust 1.95.0. The optimized CPU training test selected a locally compiled worker explicitly.
+
+| Check | Observation |
+| --- | --- |
+| Default suite | 100 tests passed on Linux in both the default and optimized profiles. Another 23 opt-in tests are excluded from each default run. Formatting and Clippy with warnings denied passed. The Windows GNU x64 target passed a locked, optimized check of all targets. |
+| Screens | Headless egui rendering produced all seven workspaces at 1360 × 850 and 900 × 620. Setup starts with 15 independently collapsed sections. |
+| Frame preparation | With 10,000 synthetic records and 100 warm frames, Grid took 1.16 ms at the median and 1.77 ms at p95. Galaxy took 1.41 and 1.89 ms. List took 0.46 and 0.67 ms. These measure CPU work through tessellation and exclude GPU presentation, process startup and model loading. |
+| Motion | The atom requested frames independently of pointer events and background jobs. Galaxy tests covered a grab, a flick, inertial decay, a pause and reduced motion. Simulated 30 to 144 Hz updates produced consistent travel. No Windows display was available to measure actual frame pacing. |
+| Memory controls | A Linux CPU SDXS render accepted a 4 GiB buffer budget, tiled VAE and split guidance. The patched Plakat worker accepted explicit CPU selection and returned a structurally valid one step SD 1.5 LoRA. GPU memory savings have not been measured. |
+| Discover | All four live provider feeds and a cover from each passed. Both Tensor sites exposed version file hashes. A 9,547,795 byte Civitai LoRA passed the real download queue, library reopen and repeat selection in Create with one adapter in the stack. Screen tests rendered a populated grid and details from the cache. |
+| Local captioning | WD14 and ONNX Runtime 1.22.0 produced 25 general tags on one test image. This checks model loading and inference. Caption accuracy needs human review. |
+| Image generation | On Linux CPU, two 256 × 256 SDXS renders matched the CLI pixel for pixel. The first worker run took 6.36 s versus 4.96 s for CLI. The repeat took 3.91 s versus 5.85 s. Cancellation stopped the worker. The Live Canvas preview left no saved output and a queued final render reopened successfully. |
+| Training | The local optimized worker completed the three image SD 1.5 test in 69.77 s including setup and output verification. The early development worker took 324.83 s on the same fixture. Both runs shared CPU time with other tasks. |
+| LoRA use | The renderer applied all 384 LoRA tensors from the new final export. Same-seed output changed and the masked edit preserved protected pixels. The comparison test took 31.93 s. |
+
+No Windows runtime, GPU training, SDXL training or SD 2.1 training result is implied. The small comparison runs measure behavior on this host. They cannot establish improvements to visual quality or general performance across hardware.
+
 ## 0.1.1 setup and updates
 
 The Linux and Windows x64 release builds completed. The Windows binary uses the GUI subsystem. The two public Windows links returned files identical to the local build. The hosted Windows trainer download matched its expected hash. Windows execution and driver behavior still require native testing.
