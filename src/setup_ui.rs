@@ -13,9 +13,9 @@ use bop_not_slop::{
 use eframe::egui::{collapsing_header::CollapsingState, *};
 use std::path::Path;
 
-const RELEASE: &str = "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.2.0";
+const RELEASE: &str = "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.0";
 const TRAINER: &str =
-    "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.2.0/trainer-licenses";
+    "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.0/trainer-licenses";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Item {
@@ -185,6 +185,24 @@ fn link(ui: &mut Ui, name: &str, url: &str) {
 }
 
 impl Studio {
+    pub(crate) fn engine_options(&mut self, trainer: bool) {
+        self.open_setup_section(if trainer { Training } else { Generation });
+    }
+
+    pub(crate) fn starter_options(&mut self) {
+        self.open_setup_section(Starter);
+    }
+
+    fn open_setup_section(&mut self, item: Item) {
+        self.ctx
+            .data_mut(|d| d.insert_temp(Id::new("setup-target"), item));
+        let id = Id::new(("bno-setup-section", item));
+        let mut state = CollapsingState::load_with_default_open(&self.ctx, id, false);
+        state.set_open(true);
+        state.store(&self.ctx);
+        self.s.page = Page::Setup;
+    }
+
     pub fn settings(&mut self, ctx: &Context) {
         CentralPanel::default()
             .frame(Frame::new().inner_margin(Margin::symmetric(22, 18)))
@@ -235,6 +253,14 @@ impl Studio {
                 Stroke::new(1., LINE),
             );
         });
+        if index == 0
+            && Icon::FolderAdd
+                .full(ui, "Reopen welcome")
+                .on_hover_text("Choose model folders, browse Discover or check your image engine.")
+                .clicked()
+        {
+            self.open_welcome();
+        }
         for &item in items {
             ui.push_id(item, |ui| self.setup_item(ui, item, c));
         }
@@ -262,6 +288,11 @@ impl Studio {
         body.set_min_width(body.available_width());
         body.spacing_mut().item_spacing.y = 0.;
         let (rect, r) = body.allocate_exact_size(vec2(body.available_width(), 56.), Sense::click());
+        let target = Id::new("setup-target");
+        if body.ctx().data(|d| d.get_temp::<Item>(target)) == Some(item) {
+            body.ctx().data_mut(|d| d.remove::<Item>(target));
+            r.scroll_to_me(Some(Align::TOP));
+        }
         let r = r.on_hover_cursor(CursorIcon::PointingHand);
         if r.clicked() {
             state.toggle(body);
@@ -390,14 +421,19 @@ impl Studio {
                     && !bootstrap::plan(&self.s.workers).is_empty()
                     && full(ui, "Set up missing components").clicked()
                 {
-                    self.s.setup_attempted = false;
-                    self.ctx.request_repaint();
+                    for task in bootstrap::plan(&self.s.workers) {
+                        self.enqueue(task);
+                    }
                 }
                 let path = &self.s.workers.renderer;
                 if !path.as_os_str().is_empty() {
                     details(
                         ui,
-                        &format!("Active  ·  {}", short(&filename(path), 22)),
+                        &format!(
+                            "{}  ·  {}",
+                            self.file_state(crate::app::Slot::Renderer),
+                            short(&filename(path), 22)
+                        ),
                         &format!("{}\n{}", generation::RELEASE, path.display()),
                         Some(path),
                     );
@@ -414,7 +450,7 @@ impl Studio {
                         }
                     }
                 }
-                if full(ui, "Locate sd-cli").clicked() {
+                if full(ui, "Locate image engine").clicked() {
                     self.pick(Pick::Renderer);
                 }
                 link(
@@ -428,7 +464,11 @@ impl Studio {
                 if !path.as_os_str().is_empty() {
                     details(
                         ui,
-                        &format!("Active  ·  {}", short(&filename(path), 22)),
+                        &format!(
+                            "{}  ·  {}",
+                            self.file_state(crate::app::Slot::Trainer),
+                            short(&filename(path), 22)
+                        ),
                         &path.display().to_string(),
                         Some(path),
                     );
@@ -450,6 +490,7 @@ impl Studio {
             }
             Hardware => {
                 ui.add(Label::new(self.hardware.as_str()).wrap());
+                self.speed_test_link(ui);
                 row(ui, "sd-cli", generation::RELEASE);
                 row(ui, "Plakat", training::VERSION);
             }
@@ -537,6 +578,7 @@ impl Studio {
                     c,
                     self.s.view.reduced,
                 );
+                self.update_button(ui);
                 if self.checking_updates {
                     hint(ui, "Checking GitHub…");
                 } else if full(ui, "Check now").clicked() {
@@ -621,6 +663,12 @@ mod tests {
         draw(&mut app);
         assert!(section(Generation).is_open());
         assert!(!section(Training).is_open());
+        let before = app.s.jobs.len();
+        app.starter_options();
+        draw(&mut app);
+        assert!(section(Starter).is_open());
+        assert!(!section(Training).is_open());
+        assert_eq!(app.s.jobs.len(), before);
         Ok(())
     }
     #[test]

@@ -14,6 +14,7 @@ pub struct Discovery {
     pub grid: bool,
     pub previews: bool,
     pub automatic: bool,
+    pub(super) idle_search: Option<bool>,
     pub enabled: [bool; 4],
     pub library: HashSet<String>,
     popular: [Vec<String>; 4],
@@ -25,11 +26,17 @@ impl Default for Discovery {
             grid: true,
             previews: true,
             automatic: true,
+            idle_search: None,
             enabled: [true; 4],
             library: Default::default(),
             popular: Default::default(),
             checked: [0; 4],
         }
+    }
+}
+impl Discovery {
+    pub(super) fn search_on_pause(&self) -> bool {
+        self.idle_search.unwrap_or(self.automatic)
     }
 }
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -41,22 +48,80 @@ pub(super) enum Order {
     Likes,
     Cached,
 }
+struct ViewFilters {
+    family: String,
+    query: String,
+    kind: Kind,
+    saved: bool,
+    source: Option<usize>,
+    order: Order,
+    refine: filters::Filters,
+}
+
 #[derive(Default)]
 pub struct Browser {
+    last_filters: [Option<ViewFilters>; 2],
     pub(super) source: Option<usize>,
     pub(super) order: Order,
     pub(super) errors: [Option<String>; 4],
     pub(super) loading: [bool; 4],
     pub(super) scroll_top: bool,
     started: bool,
+    pub(crate) due: Option<f64>,
+    requested_at: [Option<f64>; 4],
+    #[cfg(test)]
+    pub(super) intercept_requests: bool,
     pub(super) refine: filters::Filters,
     pub(super) tags: Option<(usize, bool, Vec<String>)>,
     pub(super) filter: Option<(String, String, Kind, catalog::Refinements)>,
     results: [Option<Vec<String>>; 4],
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Fetch {
+    Popular,
+    Search,
+    Refresh,
+}
+
 impl Studio {
+    pub(crate) fn search_all_loras(&mut self) {
+        self.clear_filters();
+        self.s.page = Page::Discover;
+        self.query = self.local_query.clone();
+        self.kind = Kind::Lora;
+        self.refresh_feed();
+    }
+
+    pub(crate) fn remember_filters(&mut self) {
+        if matches!(self.s.page, Page::Discover | Page::Library) {
+            let slot = usize::from(self.s.page == Page::Library);
+            self.browser.last_filters[slot] = Some(ViewFilters {
+                family: self.family.clone(),
+                query: self.query.clone(),
+                kind: self.kind,
+                saved: self.saved,
+                source: self.browser.source,
+                order: self.browser.order,
+                refine: self.browser.refine.clone(),
+            });
+        }
+    }
+    pub(crate) fn restore_filters(&mut self, page: Page) {
+        let slot = usize::from(page == Page::Library);
+        self.clear_filters();
+        if let Some(last) = self.browser.last_filters[slot].take() {
+            self.family = last.family;
+            self.query = last.query;
+            self.kind = last.kind;
+            self.saved = last.saved;
+            self.browser.source = last.source;
+            self.browser.order = last.order;
+            self.browser.refine = last.refine;
+        }
+    }
     pub fn clear_filters(&mut self) {
         self.query.clear();
+        self.browser.due = None;
         self.kind = Kind::Other;
         self.family = "All".into();
         self.browser.source = None;
@@ -67,16 +132,38 @@ impl Studio {
         self.right = false;
     }
 
+    pub(crate) fn discover_models(&mut self, kind: Kind) {
+        self.clear_filters();
+        self.kind = kind;
+        self.s.page = Page::Discover;
+        self.refresh_feed();
+    }
+
     pub fn start_discovery(&mut self) {
-        if self.browser.started || !self.s.discovery.automatic || self.pending != 0 {
+        if self.browser.started
+            || !self.s.discovery.automatic
+            || self.pending != 0
+            || self.browser.due.is_some()
+        {
             return;
         }
         self.browser.started = true;
-        self.fetch_feed(true);
+        self.dispatch_feed(Fetch::Popular);
     }
 
-    pub(super) fn fetch_feed(&mut self, automatic: bool) {
-        // Never send partially typed text during an automatic refresh.
+    pub(super) fn request_search(&mut self) {
+        self.dispatch_feed(Fetch::Search);
+    }
+
+    pub(super) fn refresh_feed(&mut self) {
+        self.commit_tokens();
+        self.dispatch_feed(Fetch::Refresh);
+    }
+
+    fn dispatch_feed(&mut self, mode: Fetch) {
+        let automatic = mode == Fetch::Popular;
+        let force = mode == Fetch::Refresh;
+        // Opening Discover refreshes popular listings independently of edits.
         let (q, f, k) = if automatic {
             (String::new(), "All".to_owned(), Kind::Other)
         } else {
@@ -89,18 +176,32 @@ impl Studio {
         };
         let basic = terms == catalog::Refinements::default();
         let baseline = q.is_empty() && f == "All" && k == Kind::Other && basic;
-        self.serial = self.serial.wrapping_add(1);
-        self.pending = 0;
+        let filter = (!baseline).then(|| (q.clone(), f.clone(), k, terms.clone()));
+        let time = self.ctx.input(|i| i.time);
+        let same = self.browser.filter == filter;
+        if !automatic {
+            self.browser.due = None;
+        }
+        // Keep same-query requests in flight when switching provider tabs.
+        // A fresh serial prevents older replies from populating a new query.
+        if !same || automatic || force {
+            self.serial = self.serial.wrapping_add(1);
+            self.pending = 0;
+            self.browser.loading = [false; 4];
+            self.browser.results = Default::default();
+            self.browser.requested_at = [None; 4];
+            self.browser.errors = Default::default();
+            self.browser.filter = filter;
+        }
         self.browser.started = true;
-        self.browser.loading = [false; 4];
-        self.browser.results = Default::default();
-        self.browser.filter = (!baseline).then(|| (q.clone(), f.clone(), k, terms.clone()));
         if !automatic {
             self.browser.scroll_top = true;
             if self.browser.order == Order::Cached {
                 self.browser.order = Order::Popular;
             }
-            self.retry_thumbnails();
+            if force {
+                self.retry_thumbnails();
+            }
         }
         let now = stamp();
         for (slot, src) in SOURCES.into_iter().enumerate() {
@@ -119,17 +220,36 @@ impl Studio {
             {
                 continue;
             }
+            let recent =
+                self.browser.requested_at[slot].is_some_and(|t| (0.0..30.).contains(&(time - t)));
+            if same
+                && !automatic
+                && !force
+                && (self.browser.loading[slot]
+                    || recent
+                        && self.browser.errors[slot].is_none()
+                        && (self.browser.results[slot].is_some()
+                            || baseline && !prefs.popular[slot].is_empty()))
+            {
+                continue;
+            }
+            self.browser.requested_at[slot] = Some(time);
             let token = self.source_token(src);
             let (query, family, serial) = (q.clone(), f.clone(), self.serial);
             self.pending += 1;
             self.browser.loading[slot] = true;
             self.browser.errors[slot] = None;
+            // Offline tests complete the exact pending slots with fixture responses.
+            #[cfg(test)]
+            if self.browser.intercept_requests {
+                continue;
+            }
             let terms = terms.clone();
             self.spawn(move || {
                 let result = if !basic {
                     terms.request(src, &query, &family, k, token.as_deref())
                 } else if query.is_empty() {
-                    catalog::popular(src, &family, k, token.as_deref())
+                    catalog::popular_versions(src, &family, k, token.as_deref())
                 } else {
                     catalog::search(src, &query, &family, k, token.as_deref())
                 };
@@ -184,6 +304,50 @@ impl Studio {
             .map_or_else(|| model.clone(), |source| model.for_source(source))
     }
 
+    /// Use the provider listing URL, never a title or a guessed family.
+    /// Keep the exact selected version accessible even if it is an imperfect match.
+    pub(super) fn grouped(&self, items: Vec<usize>) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
+        if self.s.page != Page::Discover {
+            return (items, HashMap::new());
+        }
+        let mut by_url = HashMap::<&str, usize>::new();
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        for i in items {
+            let model = &self.models[i];
+            let source = self.selected_provider(model);
+            let url = source
+                .and_then(|s| model.alternates.iter().find(|o| o.source == s))
+                .map_or(model.url.as_str(), |o| o.url.as_str());
+            if let Some((listing, _)) = url.split_once("?modelVersionId=") {
+                if let Some(&slot) = by_url.get(listing) {
+                    rows[slot].push(i);
+                    continue;
+                }
+                by_url.insert(listing, rows.len());
+            }
+            rows.push(vec![i]);
+        }
+        let mut indices = Vec::with_capacity(rows.len());
+        let mut versions = HashMap::new();
+        for row in rows {
+            let mut primary = row[0];
+            if row.len() > 1 {
+                primary = *row
+                    .iter()
+                    .find(|&&i| self.models[i].id() == self.s.selected)
+                    .or_else(|| row.iter().find(|&&i| self.models[i].path.is_some()))
+                    .or_else(|| {
+                        row.iter()
+                            .find(|&&i| self.view_model(&self.models[i]).installable())
+                    })
+                    .unwrap_or(&primary);
+                versions.insert(primary, row);
+            }
+            indices.push(primary);
+        }
+        (indices, versions)
+    }
+
     pub(super) fn visible(&self) -> Vec<usize> {
         let remote = self.s.page == Page::Discover;
         let q = self.query.trim().to_lowercase();
@@ -201,15 +365,10 @@ impl Studio {
             .trim_start_matches('@')
             .trim()
             .to_lowercase();
-        let matches_search = browser.filter.as_ref().is_some_and(|(query, f, k, terms)| {
-            query == self.query.trim()
-                && *f == self.family
-                && *k == self.kind
-                && *terms == refine.remote()
-        });
+        let matches_search = browser.filter.is_some() && self.current_listing();
         let active = |i: usize| prefs.enabled[i] && browser.source.is_none_or(|s| s == i);
         let mut rank = HashMap::new();
-        let primary = remote && !self.saved && browser.order != Order::Cached;
+        let primary = remote && !self.local_search();
         if primary {
             for i in 0..4 {
                 if !active(i) {

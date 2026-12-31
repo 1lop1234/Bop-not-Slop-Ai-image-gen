@@ -1,4 +1,5 @@
-//! Stable release notifications. No executable data is accepted from this endpoint.
+//! Stable release checks and user-initiated in-app installation.
+pub mod install;
 use anyhow::{Result, ensure};
 use semver::Version;
 use serde::{Deserialize, Serialize};

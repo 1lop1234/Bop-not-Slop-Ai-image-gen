@@ -1,8 +1,17 @@
+mod browse;
+mod files;
+mod index;
+pub(crate) use files::Slot;
+mod offer;
 mod previews;
 mod recovery;
+mod starter;
+mod updater;
+mod welcome;
 use crate::{
     discover::{Browser, Discovery},
     icons::{Icon, external_link},
+    instance::Workspace,
 };
 use crate::{sky::*, ui::*};
 use anyhow::{Context as _, Result};
@@ -40,11 +49,17 @@ pub enum Page {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct State {
+    pub starred_images: HashSet<u64>,
+    pub advanced_sampling: bool,
+    pub wipe_compare: bool,
+    pub model_root: Option<PathBuf>,
     pub page: Page,
     pub view: View,
     pub discovery: Discovery,
     pub workers: Workers,
     pub setup_attempted: bool,
+    pub welcome_seen: bool,
+    pub speed_offer_seen: bool,
     pub trainer_v2_checked: bool,
     pub jpeg_quality: Option<u8>,
     pub updates: bop_not_slop::updates::Preferences,
@@ -65,10 +80,13 @@ pub enum Pick {
     File,
     Match(Box<Model>),
     Folder,
+    WelcomeFolder,
+    Storage,
     Dataset,
     Renderer,
     Trainer,
     Resume,
+    TrainingCheckpoint(PathBuf),
     Init,
     Mask,
     Vae,
@@ -77,6 +95,8 @@ pub enum Pick {
     T5,
     Llm,
     Detector,
+    CharacterProfile(PathBuf),
+    CharacterAdapter(PathBuf),
     ControlModel(String),
     ControlImage,
     DetailModel,
@@ -92,26 +112,40 @@ pub enum Msg {
     UpdateChecked(Result<String>),
     Recipe(Box<Recipe>),
     ImageRecipe(Option<PathBuf>, Box<bop_not_slop::recipe::png::Imported>),
-    Loaded(Result<Vec<Model>>),
-    Scanned(Vec<Model>),
+    Loaded(Result<index::Loaded>),
+    IndexSaved(u64, Result<()>),
+    Picks(u64, Result<Box<starter::Picks>>),
+    StorageFree(PathBuf, Result<u64>),
+    Suggested(Vec<(String, PathBuf)>),
+    FileChecked(Slot, u64, files::Checked),
+    SpeedInputs(usize, bool),
+    Scanned(Vec<Model>, Page, bool, Vec<String>),
     Hits(usize, usize, Result<Vec<Model>>),
     Linked(String, Box<Model>),
     Selected(Pick, PathBuf),
     Inspected(u64, PathBuf, Result<Dataset>),
+    TrainingCheckpoint(PathBuf, Box<Model>),
     Review(u64, training::review::Review),
     SampleReview(Vec<(u64, String)>),
     Texture(u64, String, Result<ColorImage>),
     Detected(PathBuf, Vec<[f32; 4]>),
     Hardware(String, u32, Option<u64>),
+    Browse(Pick),
+    Entries(u64, Result<Vec<(PathBuf, bool)>>),
+    Exported(PathBuf),
     Note(String),
     Error(String),
 }
 
 pub struct Studio {
     pub live: crate::live::Live,
+    pub(crate) benchmark: crate::benchmark::Benchmark,
     pub embedded: Option<(PathBuf, Box<bop_not_slop::recipe::png::Imported>)>,
     pub captions: crate::captions::CaptionStudio,
+    pub(crate) files: files::Files,
     pub root: PathBuf,
+    index: index::Writer,
+    index_issue: Option<String>,
     _lock: fs::File,
     pub s: State,
     pub sky: Sky,
@@ -141,7 +175,7 @@ pub struct Studio {
     tx: mpsc::Sender<Msg>,
     thumbs: Previews,
     dirty: Option<Instant>,
-    cache_ready: bool,
+    pub(crate) cache_ready: bool,
     pub left: bool,
     pub right: bool,
     pub pic: usize,
@@ -149,19 +183,28 @@ pub struct Studio {
     pub elapsed: f32,
     start: Instant,
     pub history: usize,
+    pub(crate) variation_requested: bool,
+    pub(crate) variations: Option<crate::studio::variations::Variations>,
+    pub(crate) starred_only: bool,
+    pub(crate) history_selection: Option<u64>,
+    pub(crate) compare_at: f32,
+    warning: bool,
+    exported: Option<PathBuf>,
+    welcome: welcome::Welcome,
+    starter: starter::Starter,
+    browse: Option<browse::Browser>,
+    starter_install: Option<starter::Install>,
+    offer: offer::Offer,
+    scans: usize,
+    pub local_query: String,
+    pub(crate) retry_review: Option<u64>,
+    pub lora_trials: std::collections::HashMap<PathBuf, PathBuf>,
     pub checking_updates: bool,
     dismiss_update: bool,
-}
-
-fn read<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result<T> {
-    match fs::read(p) {
-        Ok(buf) => {
-            Ok(serde_json::from_slice(&buf)
-                .with_context(|| format!("Cannot read {}", p.display()))?)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(e.into()),
-    }
+    pub(crate) restart: Option<mpsc::Sender<bop_not_slop::updates::install::Prepared>>,
+    pub(crate) save_to_pictures: bool,
+    pub(crate) dialogs: std::sync::Arc<()>,
+    transfer: Option<updater::Transfer>,
 }
 
 pub fn decode(path: Option<PathBuf>, remote: Option<Model>, bound: u32) -> Result<ColorImage> {
@@ -196,24 +239,29 @@ pub fn decode(path: Option<PathBuf>, remote: Option<Model>, bound: u32) -> Resul
 }
 
 impl Studio {
+    #[cfg(test)]
     pub fn new(ctx: &Context, root: PathBuf, start: Instant) -> Result<Self> {
-        fs::create_dir_all(&root)?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join("studio.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("This workspace is already open")?;
+        let workspace = Workspace::claim(root)?.context("This workspace is already open")?;
+        Self::from_workspace(ctx, workspace, start)
+    }
+
+    pub fn from_workspace(ctx: &Context, workspace: Workspace, start: Instant) -> Result<Self> {
+        let (root, lock) = workspace.into_parts();
         setup(ctx);
+        let fresh =
+            !root.join("studio.json").exists() && !root.join("studio.previous.json").exists();
         let (mut state, recovered) = recovery::load(&root)?;
         recover(&mut state.jobs);
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             live: Default::default(),
+            benchmark: Default::default(),
             embedded: None,
             captions: Default::default(),
+            files: Default::default(),
             root,
+            index: Default::default(),
+            index_issue: None,
             _lock: lock,
             s: state,
             sky: Sky::new(ctx),
@@ -251,11 +299,31 @@ impl Studio {
             elapsed: 0.,
             start,
             history: 0,
+            variation_requested: false,
+            variations: None,
+            starred_only: false,
+            history_selection: None,
+            compare_at: 0.5,
+            warning: false,
+            exported: None,
+            browse: None,
+            starter: Default::default(),
+            starter_install: None,
+            welcome: welcome::Welcome::default(),
+            offer: offer::Offer::default(),
+            scans: 0,
+            local_query: String::new(),
+            retry_review: None,
+            lora_trials: Default::default(),
             checking_updates: false,
             dismiss_update: false,
+            restart: None,
+            save_to_pictures: false,
+            dialogs: Default::default(),
+            transfer: None,
         };
-        let index = app.root.join("catalog.json");
-        app.spawn(move || Ok(Msg::Loaded(read(&index))));
+        app.welcome.fresh = fresh;
+        app.load_index();
         app.spawn(|| {
             let (desc, vram, ram) = bop_not_slop::hardware::detect();
             Ok(Msg::Hardware(desc, vram, ram))
@@ -269,10 +337,18 @@ impl Studio {
         Ok(app)
     }
     pub fn say(&mut self, msg: impl Into<String>) {
+        self.exported = None;
+        self.warning = false;
         self.note = msg.into();
         self.failed = false;
     }
+    pub(crate) fn warn(&mut self, msg: impl Into<String>) {
+        self.say(msg);
+        self.warning = true;
+    }
     pub fn error(&mut self, e: impl Into<String>) {
+        self.exported = None;
+        self.warning = false;
         self.note = e.into();
         self.failed = true;
     }
@@ -322,25 +398,23 @@ impl Studio {
     pub(crate) fn retry_thumbnails(&mut self) {
         self.thumbs.retry();
     }
-    pub fn save_state(&mut self) {
+    fn try_save(&mut self) -> Result<()> {
+        atomic_bytes(
+            &self.root.join("studio.json"),
+            &serde_json::to_vec(&self.s)?,
+        )?;
         self.dirty = None;
-        let result = serde_json::to_vec(&self.s)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| atomic_bytes(&self.root.join("studio.json"), &b));
-        if let Err(e) = result {
+        Ok(())
+    }
+    pub fn save_state(&mut self) {
+        if let Err(e) = self.try_save() {
+            self.dirty = None;
             self.error(format!("Could not save workspace. {e}"));
         }
     }
     pub(crate) fn merge(&mut self, items: Vec<Model>) {
         catalog::merge(&mut self.models, items);
-        if self.cache_ready {
-            let result = serde_json::to_vec(&self.models)
-                .map_err(anyhow::Error::from)
-                .and_then(|b| atomic_bytes(&self.root.join("catalog.json"), &b));
-            if let Err(e) = result {
-                self.error(format!("Index save failed. {e}"));
-            }
-        }
+        self.persist_index();
     }
     pub fn switch_project(&mut self, path: PathBuf) {
         if self.s.training.folder == path {
@@ -381,49 +455,90 @@ impl Studio {
         });
     }
     pub fn pick(&self, what: Pick) {
+        self.pick_at(what, None);
+    }
+    fn pick_at(&self, what: Pick, path: Option<PathBuf>) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let save_to_pictures = self.save_to_pictures;
+        let busy = self.dialogs.clone();
         self.spawn(move || {
-            let d = rfd::FileDialog::new();
-            let chosen = match &what {
-                Pick::Folder | Pick::Dataset => d.pick_folder(),
-                Pick::Init | Pick::Mask | Pick::ControlImage => d
-                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file(),
-                Pick::Match(_) | Pick::ControlModel(_) | Pick::DetailModel | Pick::Upscaler => {
-                    d.add_filter("SafeTensors", &["safetensors"]).pick_file()
+            // Holds the update guard across the native dialog and any file IO.
+            let _dialog = busy;
+            if path.is_none()
+                && save_to_pictures
+                && let Pick::Export(src, format) = &what
+            {
+                let dirs =
+                    directories::UserDirs::new().context("Could not find your Pictures folder.")?;
+                let pictures = dirs
+                    .picture_dir()
+                    .map(Path::to_owned)
+                    .unwrap_or_else(|| dirs.home_dir().join("Pictures"));
+                let path = format.save_copy(src, &pictures.join("BNO"))?;
+                return Ok(Msg::Exported(path));
+            }
+            let fallback = path.is_some();
+            let chosen = path.or_else(|| {
+                let d = rfd::FileDialog::new();
+                match &what {
+                    Pick::Folder | Pick::Dataset | Pick::WelcomeFolder | Pick::Storage => {
+                        d.pick_folder()
+                    }
+                    Pick::Init | Pick::Mask | Pick::ControlImage => d
+                        .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file(),
+                    Pick::CharacterProfile(_) => d
+                        .set_title("Choose a BNO character profile")
+                        .add_filter("BNO character", &["bno-character"])
+                        .pick_file(),
+                    Pick::CharacterAdapter(_) => d
+                        .set_title("Choose IP-Adapter Classic SDXL ViT-H")
+                        .add_filter("SafeTensors", &["safetensors"])
+                        .pick_file(),
+                    Pick::TrainingCheckpoint(_)
+                    | Pick::Match(_)
+                    | Pick::ControlModel(_)
+                    | Pick::DetailModel
+                    | Pick::Upscaler => d.add_filter("SafeTensors", &["safetensors"]).pick_file(),
+                    Pick::Renderer | Pick::Trainer => d
+                        .set_title("Choose a trusted local engine executable")
+                        .pick_file(),
+                    Pick::Export(_, format) => d
+                        .set_file_name(format!("Bop Not Slop.{}", format.extensions()[0]))
+                        .add_filter(format.label(), format.extensions())
+                        .save_file(),
+                    Pick::TaggedPng(..) => d
+                        .set_file_name("Bop Not Slop.png")
+                        .add_filter("PNG", &["png"])
+                        .save_file(),
+                    Pick::LoadRecipe => d.add_filter("Recipe or PNG", &["json", "png"]).pick_file(),
+                    Pick::SaveRecipe(_) => d
+                        .set_file_name("recipe.json")
+                        .add_filter("Recipe", &["json"])
+                        .save_file(),
+                    Pick::Kohya(_) => d
+                        .set_file_name("dataset.toml")
+                        .add_filter("Dataset", &["toml"])
+                        .save_file(),
+                    _ => d.add_filter("Model", &["safetensors", "gguf"]).pick_file(),
                 }
-                Pick::Renderer | Pick::Trainer => d
-                    .set_title("Choose a trusted local engine executable")
-                    .pick_file(),
-                Pick::Export(_, format) => d
-                    .set_file_name(format!("Bop Not Slop.{}", format.extensions()[0]))
-                    .add_filter(format.label(), format.extensions())
-                    .save_file(),
-                Pick::TaggedPng(..) => d
-                    .set_file_name("Bop Not Slop.png")
-                    .add_filter("PNG", &["png"])
-                    .save_file(),
-                Pick::LoadRecipe => d.add_filter("Recipe or PNG", &["json", "png"]).pick_file(),
-                Pick::SaveRecipe(_) => d
-                    .set_file_name("recipe.json")
-                    .add_filter("Recipe", &["json"])
-                    .save_file(),
-                Pick::Kohya(_) => d
-                    .set_file_name("dataset.toml")
-                    .add_filter("Dataset", &["toml"])
-                    .save_file(),
-                _ => d.add_filter("Model", &["safetensors", "gguf"]).pick_file(),
-            };
+            });
             if let Some(p) = chosen {
+                if fallback {
+                    browse::validate(&what, &p)?;
+                }
                 match &what {
                     Pick::Export(src, format) => {
                         let p = format.save(src, &p)?;
-                        return Ok(Msg::Note(format!("Exported {}", p.display())));
+                        return Ok(Msg::Exported(p));
                     }
                     Pick::TaggedPng(src, recipe) => {
                         let p = Format::Png.destination(src, &p)?;
                         let data = bop_not_slop::recipe::png::export(src, recipe)?;
                         atomic_bytes(&p, &data)?;
-                        return Ok(Msg::Note("Exported PNG with settings".into()));
+                        return Ok(Msg::Exported(p));
                     }
                     Pick::SaveRecipe(body) => {
                         atomic_bytes(&p, body)?;
@@ -437,6 +552,10 @@ impl Studio {
                         return Ok(Msg::ImageRecipe(None, Box::new(image)));
                     }
                     Pick::LoadRecipe => return Ok(Msg::Recipe(Box::new(Recipe::read(&p)?))),
+                    Pick::TrainingCheckpoint(project) => {
+                        let model = catalog::scan(&p)?.pop().context("No checkpoint found")?;
+                        return Ok(Msg::TrainingCheckpoint(project.clone(), Box::new(model)));
+                    }
                     Pick::Match(remote) => {
                         let model = catalog::attach_file(remote, &p)?;
                         return Ok(Msg::Linked(remote.id().to_owned(), Box::new(model)));
@@ -448,23 +567,33 @@ impl Studio {
                     _ => return Ok(Msg::Selected(what, p)),
                 }
             }
+            if cfg!(target_os = "linux") {
+                return Ok(Msg::Browse(what));
+            }
             Ok(Msg::Note(String::new()))
         });
     }
     pub fn selected(&mut self, what: Pick, path: PathBuf) {
+        if matches!(what, Pick::CharacterProfile(_) | Pick::CharacterAdapter(_))
+            && !self.reference_available(&self.s.gen_settings.model)
+        {
+            return;
+        }
         let g = &mut self.s.gen_settings;
         match what {
-            Pick::File | Pick::Folder => {
-                self.say("Indexing models in place…");
-                self.spawn(move || Ok(Msg::Scanned(catalog::scan(&path)?)));
-            }
+            Pick::File | Pick::Folder => self.scan_models(vec![path]),
+            Pick::Storage => self.set_storage(path.join("BNO")),
+            Pick::WelcomeFolder => self.welcome.add(filename(&path), path, true),
             Pick::Renderer => self.s.workers.renderer = path,
             Pick::Trainer => self.s.workers.trainer = path,
             Pick::Dataset => {
                 self.switch_project(path);
                 self.inspect();
             }
-            Pick::Resume => self.s.training.resume = Some(path),
+            Pick::Resume => {
+                self.s.training.follow_create = false;
+                self.s.training.resume = Some(path);
+            }
             Pick::Init => {
                 self.embedded = None;
                 g.init = Some(path);
@@ -482,6 +611,19 @@ impl Studio {
             Pick::T5 => g.t5xxl = Some(path),
             Pick::Llm => g.llm = Some(path),
             Pick::Detector => self.s.detector = Some(path),
+            // File dialogs run off-thread. Discard selections for a model or
+            // profile that has since been replaced or cleared.
+            Pick::CharacterProfile(model) if model == g.model => {
+                g.character.get_or_insert_with(Default::default).profile = path;
+                self.live.cancel();
+            }
+            Pick::CharacterAdapter(profile) => {
+                if let Some(c) = &mut g.character
+                    && c.profile == profile
+                {
+                    c.adapter = path;
+                }
+            }
             Pick::ControlModel(family) => {
                 g.effects.control_family = family;
                 g.effects.control_model = Some(path);
@@ -514,11 +656,27 @@ impl Studio {
             return;
         }
         self.s.page = Page::Create;
+        self.mark_changed();
         self.say(format!("Added {} to Create", m.name));
     }
-    pub fn enqueue(&mut self, task: Task) {
+    pub fn enqueue(&mut self, mut task: Task) {
+        if let Task::Generate(g, _) = &task
+            && g.character.is_some()
+            && !self.reference_available(&g.model)
+        {
+            self.error("This previous job used an unavailable reference. Open the image in History to start a new branch.");
+            return;
+        }
+        if let Task::Train(t) = &mut task {
+            t.follow_create = false;
+        }
         self.live.cancel();
-        let job = Job::new(task, &self.s.jobs);
+        let mut job = Job::new(task, &self.s.jobs);
+        if let Task::Download(m) = &job.task
+            && let Some(root) = &self.s.model_root
+        {
+            job.model_directory = Some(starter::directory(root, m.kind));
+        }
         self.say(format!("Queued {}", job.task.title()));
         self.s.jobs.push(job);
         self.save_state();
@@ -535,6 +693,14 @@ impl Studio {
     }
     pub(crate) fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Browse(what) => self.start_browse(what),
+            Msg::Entries(id, entries) => self.receive_entries(id, entries),
+            Msg::Exported(path) => {
+                self.say(format!("Exported {}", path.display()));
+                self.exported = Some(path);
+            }
+            Msg::Picks(id, result) => self.receive_picks(id, result),
+            Msg::StorageFree(path, free) => self.receive_space(path, free),
             Msg::UpdateChecked(result) => {
                 self.checking_updates = false;
                 self.s.updates.record(stamp(), result);
@@ -585,15 +751,22 @@ impl Studio {
                     self.show_source = true;
                 }
             }
+            Msg::IndexSaved(revision, result) => self.saved_index(revision, result),
             Msg::Loaded(Err(error)) => {
-                self.error(format!("Could not read the model cache. {error:#}"));
+                self.index_issue = Some(format!(
+                    "Library unavailable. New imports are temporary. {error:#}"
+                ));
                 // Leave the user's unreadable cache untouched. Feed and in-memory
                 // imports can still operate independently for this session.
                 if self.s.page == Page::Discover {
                     self.start_discovery();
                 }
             }
-            Msg::Loaded(Ok(items)) => {
+            Msg::Loaded(Ok((items, notice))) => {
+                self.index_issue = None;
+                if let Some(note) = notice {
+                    self.say(note);
+                }
                 // update() starts network work after the first paint. A fast
                 // cache read can be the final wakeup on a quiet desktop.
                 self.ctx.request_repaint();
@@ -602,19 +775,90 @@ impl Studio {
                     self.cache_ready = true;
                 } else {
                     self.cache_ready = true;
-                    self.merge(items);
+                    let fresh = std::mem::replace(&mut self.models, items);
+                    self.merge(fresh);
                 }
             }
             Msg::Selected(p, path) => self.selected(p, path),
-            Msg::Scanned(items) => {
-                let n = items.len();
-                if let Some(first) = items.first() {
-                    self.s.selected = first.id().into();
+            Msg::FileChecked(slot, generation, result) => {
+                self.files.accept(slot, generation, result)
+            }
+            Msg::SpeedInputs(request, ready) => self.checked_inputs(request, ready),
+            Msg::Suggested(paths) => {
+                for (label, path) in paths {
+                    self.welcome.add(label, path, false);
                 }
+            }
+            Msg::Scanned(items, origin, file, failures) => {
+                self.scans = self.scans.saturating_sub(1);
+                if items.is_empty() {
+                    self.error(if failures.is_empty() {
+                        "No models found. Choose a folder with .safetensors or .gguf files.".into()
+                    } else {
+                        failures.join("\n")
+                    });
+                    return;
+                }
+                let bases = items.iter().filter(|m| m.kind == Kind::Checkpoint).count();
+                let loras = items.iter().filter(|m| m.kind == Kind::Lora).count();
+                let target = if origin == Page::Create && self.s.page == origin {
+                    if file {
+                        items.first()
+                    } else if bases == 1 && self.s.gen_settings.model.as_os_str().is_empty() {
+                        items.iter().find(|m| m.kind == Kind::Checkpoint)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                .and_then(|m| m.path.clone());
+                if origin != Page::Create && self.s.page == origin {
+                    if let Some(first) = items.first() {
+                        self.s.selected = first.id().into();
+                    }
+                    self.s.page = Page::Library;
+                    self.clear_filters();
+                }
+                let base_label = if bases == 1 {
+                    "base model"
+                } else {
+                    "base models"
+                };
+                let lora_label = if loras == 1 { "LoRA" } else { "LoRAs" };
+                self.say(format!(
+                    "Indexed in place · {bases} {base_label} · {loras} {lora_label}"
+                ));
                 self.merge(items);
-                self.s.page = Page::Library;
-                self.clear_filters();
-                self.say(format!("{n} model files indexed. Originals kept in place."));
+                self.mark_changed();
+                if self.failed {
+                    return;
+                }
+                if let Some(path) = target
+                    && let Some(m) = self
+                        .models
+                        .iter()
+                        .find(|m| m.path.as_ref() == Some(&path))
+                        .cloned()
+                {
+                    self.use_model(&m);
+                    if !file && !self.failed {
+                        self.say(format!(
+                            "Selected {} · {loras} {lora_label} indexed",
+                            m.name
+                        ));
+                    }
+                } else if bases == 0 && loras == 0 {
+                    self.error("No base models or LoRAs found. Choose a folder with .safetensors or .gguf files.");
+                } else if bases == 0 && self.s.gen_settings.model.as_os_str().is_empty() {
+                    self.say(format!(
+                        "Indexed {loras} {lora_label} · Add a base model in Create."
+                    ));
+                }
+                if !failures.is_empty() {
+                    self.note = format!("{} · {}", self.note, failures.join("\n"));
+                    self.warning = !self.failed;
+                }
             }
             Msg::Hits(serial, source, result) => self.receive_catalog(serial, source, result),
             Msg::Linked(id, file) => {
@@ -640,6 +884,7 @@ impl Studio {
                 }
                 self.mark_changed();
             }
+            Msg::TrainingCheckpoint(folder, model) => self.picked_training_base(folder, *model),
             Msg::Inspected(generation, path, result) => {
                 if self.thumbs.current(generation) && self.s.training.folder == path {
                     match result {
@@ -690,6 +935,9 @@ impl Studio {
                 Vec::new()
             } else {
                 bop_not_slop::bootstrap::plan(&self.s.workers)
+                    .into_iter()
+                    .filter(|task| matches!(task, Task::AutoRenderer))
+                    .collect()
             };
             if !self.s.trainer_v2_checked
                 && training::previous_managed(&self.root, &self.s.workers.trainer)
@@ -730,7 +978,18 @@ impl Studio {
             self.ctx.request_repaint_after(Duration::from_millis(150));
             let result = loop {
                 match active.rx.try_recv() {
+                    Ok(bop_not_slop::runtime::Event::Saving) => {
+                        active.saving = true;
+                        active.remaining = None;
+                    }
+                    Ok(bop_not_slop::runtime::Event::BaseCopy(n, total)) => {
+                        active.copying_base = true;
+                        active.remaining = None;
+                        active.progress = (n, total);
+                    }
                     Ok(bop_not_slop::runtime::Event::Progress(x, y, remaining)) => {
+                        active.saving = false;
+                        active.copying_base = false;
                         active.progress = (x, y);
                         active.remaining = remaining;
                     }
@@ -790,6 +1049,7 @@ impl Studio {
                                     note = format!("{name} verified. Enable it in Live Canvas.");
                                 } else if name.starts_with("RealESRGAN")
                                     || name.starts_with("Canny")
+                                    || name.starts_with("IP-Adapter")
                                 {
                                     note = format!("{name} verified. Enable it in Create.");
                                 } else {
@@ -800,7 +1060,7 @@ impl Studio {
                                 if self.s.workers.renderer.as_os_str().is_empty() {
                                     self.s.workers.renderer = c.output;
                                 }
-                                note = "Renderer verified and ready.".into();
+                                note = "Image engine verified and ready.".into();
                             }
                             Task::AutoTrainer => {
                                 if self.s.workers.trainer.as_os_str().is_empty()
@@ -811,12 +1071,7 @@ impl Studio {
                                 {
                                     self.s.workers.trainer = c.output;
                                 }
-                                note = if self.s.workers.renderer.as_os_str().is_empty() {
-                                    "Trainer ready. Retry renderer setup in Queue.".into()
-                                } else {
-                                    "Setup complete. Add your own model or get the SDXS starter."
-                                        .into()
-                                };
+                                note = "Trainer ready.".into();
                             }
                             Task::Renderer(_) => self.s.workers.renderer = c.output,
                             Task::Trainer(_) => self.s.workers.trainer = c.output,
@@ -829,14 +1084,14 @@ impl Studio {
                             Task::Train(t) => {
                                 let n = self.schedule_samples(id, &t, &c.output);
                                 note = if n == 0 {
-                                    "Training complete. Open Library to use your LoRA.".into()
+                                    "Training complete. Use your LoRA from Queue.".into()
                                 } else {
                                     format!("LoRA ready · {n} samples queued")
                                 }
                             }
                             Task::Download(_) => {
                                 note =
-                                    "Verified and installed. Choose Use in Create in the library."
+                                    "Model installed. Choose Use in Create from Queue or the model card."
                                         .into()
                             }
                         }
@@ -863,7 +1118,9 @@ impl Studio {
                 self.save_state();
             }
         }
+        self.check_starter_install();
         if self.active.is_none()
+            && !self.benchmark.busy()
             && !self.captions.busy()
             && let Some(i) = self.s.jobs.iter().position(|j| j.status == Status::Waiting)
         {
@@ -895,7 +1152,45 @@ impl Studio {
     pub fn draw(&mut self, ctx: &Context) {
         self.update_captions();
         self.tick();
+        self.check_files();
         self.live_tick();
+        self.variation_requested = false;
+        if !self.welcome.open
+            && !self.benchmark.is_open()
+            && self.transfer.is_none()
+            && self.retry_review.is_none()
+            && self.embedded.is_none()
+            && self.browse.is_none()
+            && self.variations.is_none()
+            && std::sync::Arc::strong_count(&self.dialogs) == 1
+            && !Popup::is_any_open(ctx)
+        {
+            if self.s.page == Page::Create {
+                self.variation_requested =
+                    ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G));
+                if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+                    self.submit();
+                }
+            }
+            if (self.s.page == Page::History || self.s.page == Page::Create && !self.show_source)
+                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
+            {
+                let id = if self.s.page == Page::History {
+                    self.history_selection
+                } else {
+                    self.s.viewing
+                };
+                if let Some(p) = self
+                    .s
+                    .jobs
+                    .iter()
+                    .find(|j| Some(j.id) == id)
+                    .and_then(|j| j.output.clone())
+                {
+                    self.pick(Pick::Export(p, Format::Png));
+                }
+            }
+        }
         if ctx.input(|i| {
             i.pointer.any_released()
                 || i.events.iter().any(|e| {
@@ -910,6 +1205,9 @@ impl Studio {
             self.dirty.get_or_insert_with(Instant::now);
         }
         let drop = ctx.input(|i| {
+            if self.transfer.is_some() || self.benchmark.busy() {
+                return vec![];
+            }
             i.raw
                 .dropped_files
                 .iter()
@@ -917,6 +1215,11 @@ impl Studio {
                 .collect::<Vec<_>>()
         });
         for path in drop.into_iter().take(12) {
+            if self.welcome.open && path.is_dir() {
+                self.selected(Pick::WelcomeFolder, path);
+                continue;
+            }
+            self.welcome.open = false;
             let ext = path
                 .extension()
                 .unwrap_or_default()
@@ -977,7 +1280,14 @@ impl Studio {
                         Page::Queue,
                         Page::Setup,
                     ] {
-                        if pill(ui, &format!("{page:?}"), self.s.page == page, col).clicked() {
+                        let nav = pill(ui, &format!("{page:?}"), self.s.page == page, col);
+                        let nav = match page {
+                            Page::Discover => nav.on_hover_text("Find and download models online"),
+                            Page::Library => nav.on_hover_text("Your files and saved models"),
+                            _ => nav,
+                        };
+                        if nav.clicked() {
+                            self.remember_filters();
                             if page == Page::Train
                                 && self.data.is_none()
                                 && !self.s.training.folder.as_os_str().is_empty()
@@ -986,7 +1296,7 @@ impl Studio {
                             }
                             if self.s.page != page && matches!(page, Page::Discover | Page::Library)
                             {
-                                self.clear_filters();
+                                self.restore_filters(page);
                             }
                             self.s.page = page;
                         }
@@ -995,11 +1305,23 @@ impl Studio {
                         crate::window::controls(ui, compact);
                         if let Some(a) = &self.active {
                             let (n, d) = a.progress;
-                            let label = if d == 0 {
-                                "Working…".into()
-                            } else {
-                                format!("{:.0}%", n as f64 * 100. / d as f64)
-                            };
+                            let label =
+                                if a.saving {
+                                    "Saving…".into()
+                                } else if n == d
+                                    && d > 0
+                                    && self.s.jobs.iter().any(|j| {
+                                        j.id == a.id && matches!(j.task, Task::Generate(..))
+                                    })
+                                {
+                                    "Finishing…".into()
+                                } else if a.copying_base {
+                                    format!("Copying · {}%", n.saturating_mul(100) / d.max(1))
+                                } else if d == 0 {
+                                    "Working…".into()
+                                } else {
+                                    format!("{:.0}%", n as f64 * 100. / d as f64)
+                                };
                             if pill(ui, &label, true, col).clicked() {
                                 self.s.page = Page::Queue;
                             }
@@ -1014,7 +1336,7 @@ impl Studio {
                 });
             });
         if !self.dismiss_update
-            && let Some(tag) = self.s.updates.available()
+            && let Some(tag) = self.s.updates.available().map(str::to_owned)
         {
             TopBottomPanel::top("release")
                 .frame(
@@ -1025,7 +1347,7 @@ impl Studio {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.colored_label(col, format!("Bop Not Slop {tag} is available"));
-                        external_link(ui, "Download from GitHub", bop_not_slop::updates::PAGE);
+                        self.update_button(ui);
                         if ui.small_button("Later").clicked() {
                             self.dismiss_update = true;
                         }
@@ -1037,12 +1359,30 @@ impl Studio {
             .as_ref()
             .and_then(|a| self.s.jobs.iter().rev().find(|j| j.id == a.id))
             .and_then(|j| match j.task {
-                Task::AutoRenderer => Some("Getting the renderer for this computer…"),
+                Task::AutoRenderer => Some("Preparing the image engine…"),
                 Task::AutoTrainer => Some("Getting the LoRA trainer…"),
                 _ => None,
             });
-        if preparing.is_some() || !self.note.is_empty() {
+        if let Some(problem) = self.index_issue.clone() {
+            TopBottomPanel::bottom("library status").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Retry library").clicked() {
+                        if self.cache_ready {
+                            self.persist_index();
+                        } else {
+                            self.load_index();
+                        }
+                    }
+                    ui.add(
+                        Label::new(RichText::new(&problem).color(Color32::LIGHT_RED)).truncate(),
+                    )
+                    .on_hover_text(problem);
+                });
+            });
+        }
+        {
             TopBottomPanel::bottom("notice")
+                .exact_height(40.)
                 .frame(
                     Frame::new()
                         .fill(PANEL)
@@ -1050,13 +1390,18 @@ impl Studio {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        if let Some(dir) = self.exported.as_deref().and_then(Path::parent)
+                            && ui.button("Show folder").clicked()
+                        {
+                            self.open(dir.to_owned());
+                        }
                         if preparing.is_some() && ui.button("View queue").clicked() {
                             self.s.page = Page::Queue;
                         }
                         if !self.note.is_empty() && Icon::Close.button(ui, "Dismiss").clicked() {
-                            self.note.clear();
+                            self.say("");
                         }
-                        let text = if self.failed {
+                        let text = if self.failed || self.warning || self.exported.is_some() {
                             &self.note
                         } else {
                             preparing.unwrap_or(&self.note)
@@ -1064,6 +1409,8 @@ impl Studio {
                         ui.add(
                             Label::new(RichText::new(text).color(if self.failed {
                                 Color32::LIGHT_RED
+                            } else if self.warning {
+                                Color32::from_rgb(255, 196, 107)
                             } else {
                                 col
                             }))
@@ -1072,6 +1419,13 @@ impl Studio {
                         .on_hover_text(&self.note);
                     });
                 });
+        }
+        if !matches!(self.s.page, Page::Discover | Page::Library)
+            || self.welcome.open
+            || self.transfer.is_some()
+            || self.benchmark.is_open()
+        {
+            self.browser.due = None;
         }
         match self.s.page {
             Page::Discover | Page::Library => self.discover(ctx),
@@ -1082,6 +1436,12 @@ impl Studio {
             Page::Queue => self.queue(ctx),
         }
         crate::window::resize(ctx);
+        self.variation_window(ctx);
+        self.welcome_card(ctx);
+        self.speed_offer(ctx);
+        self.speed_test_dialog(ctx);
+        self.update_dialog(ctx);
+        self.browse_dialog(ctx);
         if self.elapsed == 0. {
             self.elapsed = self.start.elapsed().as_secs_f32() * 1e3;
         }
@@ -1089,6 +1449,7 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.first_launch();
         // Draw the first frame before scheduling network and installer work.
         if self.elapsed > 0.0 {
             self.start_services();
@@ -1101,6 +1462,7 @@ impl eframe::App for Studio {
         self.draw(ctx);
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.benchmark.shutdown();
         self.live.shutdown();
         if let Some(a) = &self.active {
             a.cancel.store(true, Ordering::Relaxed);
@@ -1108,7 +1470,9 @@ impl eframe::App for Studio {
             while t.elapsed() < Duration::from_secs(1) {
                 if !matches!(
                     a.rx.recv_timeout(Duration::from_millis(130)),
-                    Ok(bop_not_slop::runtime::Event::Progress(..))
+                    Ok(bop_not_slop::runtime::Event::Saving
+                        | bop_not_slop::runtime::Event::Progress(..)
+                        | bop_not_slop::runtime::Event::BaseCopy(..))
                 ) {
                     break;
                 }
@@ -1122,7 +1486,7 @@ impl eframe::App for Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn spin(app: &mut Studio, until: impl Fn(&Studio) -> bool) -> Result<()> {
+    pub(super) fn spin(app: &mut Studio, until: impl Fn(&Studio) -> bool) -> Result<()> {
         let start = Instant::now();
         while !until(app) {
             app.tick();
@@ -1143,7 +1507,8 @@ mod tests {
         let mut app = Studio::new(&Context::default(), root.clone(), Instant::now())?;
         app.s.updates.automatic = false;
         app.start_services();
-        assert!(app.installing(false) && app.installing(true));
+        assert!(app.installing(false) && !app.installing(true));
+        app.enqueue(Task::AutoTrainer);
         spin(&mut app, |a| !a.installing(false) && !a.installing(true))?;
         for job in &app.s.jobs {
             anyhow::ensure!(job.status == Status::Done, "{}", job.note);
@@ -1241,6 +1606,50 @@ mod tests {
     }
 
     #[test]
+    fn create_imports_nested_mixed_models_without_redirect_or_bulk_stacking() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp
+            .path()
+            .join("Forge/models/Stable-diffusion/base.safetensors");
+        let adapter = tmp.path().join("Forge/models/Lora/ink.safetensors");
+        for (path, key) in [
+            (&base, "model.diffusion_model.weight"),
+            (&adapter, "lora_unet.layer.lora_down.weight"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap())?;
+            let mut header = serde_json::to_vec(&serde_json::json!({
+                key: {"dtype":"F32", "shape":[1], "data_offsets":[0,4]}
+            }))?;
+            header.resize(header.len().next_multiple_of(8), b' ');
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.extend(1_f32.to_le_bytes());
+            fs::write(path, bytes)?;
+        }
+        let root = tmp.path().join("studio");
+        let mut app = Studio::new(&Context::default(), root.clone(), Instant::now())?;
+        app.s.page = Page::Create;
+        let folder = tmp.path().join("Forge/models");
+        app.scan_models(vec![folder.clone(), folder]);
+        spin(&mut app, |a| a.cache_ready && a.scans == 0)?;
+        assert_eq!(app.s.page, Page::Create);
+        assert_eq!(app.models.len(), 2);
+        assert_eq!(app.s.gen_settings.model, base.canonicalize()?);
+        assert!(app.s.gen_settings.loras.is_empty());
+        app.selected(Pick::File, adapter.clone());
+        spin(&mut app, |a| a.scans == 0)?;
+        assert_eq!(app.s.gen_settings.loras[0].path, adapter.canonicalize()?);
+        app.save_state();
+        drop(app);
+        let mut app = Studio::new(&Context::default(), root, Instant::now())?;
+        spin(&mut app, |a| a.cache_ready)?;
+        assert_eq!(app.models.len(), 2);
+        assert_eq!(app.s.gen_settings.loras.len(), 1);
+        assert_eq!(app.s.page, Page::Create);
+        Ok(())
+    }
+
+    #[test]
     fn first_run_is_idempotent_and_respects_update_opt_out() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut app = Studio::new(&Context::default(), dir.path().into(), Instant::now())?;
@@ -1249,7 +1658,11 @@ mod tests {
         app.start_services();
         assert!(!app.checking_updates);
         let count = app.s.jobs.len();
-        assert_eq!(count, bop_not_slop::bootstrap::plan(&app.s.workers).len());
+        assert!(!app.installing(true));
+        assert_eq!(
+            count,
+            usize::from(!bop_not_slop::generation::engines().is_empty())
+        );
         drop(app);
         let mut app = Studio::new(&Context::default(), dir.path().into(), Instant::now())?;
         app.start_services();
@@ -1360,11 +1773,36 @@ mod tests {
         let j = app.s.jobs[0].clone();
         anyhow::ensure!(j.status == Status::Done, "{}", j.note);
         eprintln!("Real SDXS end-to-end queued render took {} ms", j.millis);
+        let mut a = app.s.gen_settings.clone();
+        a.prompt = a.prompt.replace("mountains", "hills");
+        let mut b = a.clone();
+        b.prompt = b.prompt.replace("hills", "trees");
+        anyhow::ensure!(app.queue_set(vec![a, b], Some(j.id), &[]), "{}", app.note);
+        spin(&mut app, |a| {
+            a.s.jobs
+                .iter()
+                .all(|j| !matches!(j.status, Status::Running | Status::Waiting))
+        })?;
+        for v in &app.s.jobs[1..] {
+            anyhow::ensure!(v.status == Status::Done, "{}", v.note);
+            assert_eq!(v.variation_group, Some(app.s.jobs[1].id));
+            assert_eq!(
+                image::image_dimensions(v.output.as_ref().unwrap())?,
+                (256, 256)
+            );
+        }
+        let last = app.s.jobs[2].id;
+        assert_ne!(app.s.jobs[1].output, app.s.jobs[2].output);
+        assert_eq!(
+            app.s.gen_settings.prompt,
+            "sunlit mountains reflected on a still lake"
+        );
         drop(app);
         let mut app = Studio::new(&Context::default(), root, Instant::now())?;
         spin(&mut app, |a| a.cache_ready)?;
         assert_eq!(app.models.len(), 1);
-        assert_eq!(app.s.viewing, Some(j.id));
+        assert_eq!(app.s.viewing, Some(last));
+        assert_eq!(app.s.jobs[2].variation_group, Some(app.s.jobs[1].id));
         let image = image::open(app.s.jobs[0].output.as_ref().unwrap())?.into_rgb8();
         assert_eq!(image.dimensions(), (256, 256));
         assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));

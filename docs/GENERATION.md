@@ -14,6 +14,12 @@ Compatible managed CPU and Vulkan installs on Windows and Linux x64 can keep a m
 
 On a standard SD 1.5 or SDXL checkpoint, **Live Canvas** offers a family specific [LCM adapter](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/docs/models/lcm.md). Review the [SD 1.5](https://huggingface.co/latent-consistency/lcm-lora-sdv1-5/tree/cf2fced511dbe7e26c8d1d397e728fbab875db4b) or [SDXL](https://huggingface.co/latent-consistency/lcm-lora-sdxl/tree/a18548dd4956b174ec5b0d78d340c8dae0a129cd) terms before downloading. The files are 135 MB and 394 MB respectively. After installation, turn Live Canvas back on and select **LCM · 4 steps**. The preview uses the selected model and LoRAs, adds the acceleration adapter at weight 1 and samples at guidance 1. This can change composition, negative prompt response and detail. The final render retains your original settings. The additional adapter requires an available LoRA slot.
 
+## Character reference availability
+
+The experimental panel is hidden in 0.3.0. No BNO checkpoint has been released for it. A future build must list the file size and SHA-256 of each approved checkpoint in the [model checks](../src/app/files.rs). The selected local base must pass that check. An SDXL label, a familiar filename or an installed adapter cannot unlock the feature.
+
+Changing models clears the active reference. Old jobs keep their original records. A previous reference cannot silently run on an unsupported model. **Train → Character** is a separate LoRA training goal.
+
 ## Finishing controls
 
 For standard SD checkpoints the [pinned renderer](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/src/model/integrations/sd.cpp) rounds image dimensions to 64 pixel increments. When you enter or import different dimensions, **Canvas → Fit** shows the nearest supported size. Select Fit to apply it. Compatible settings stay intact and custom engines retain manual control.
@@ -29,7 +35,7 @@ Open a section in the right panel of **Create**, then switch on the desired oper
 
 ## Export an image
 
-Choose **Export** under the result in Create or **Export image** in History. Pick a format and save a separate file. Conversion runs in the background. Standard exports omit generation settings and keep the original PNG in History.
+Choose **Export** under the result in Create or **Export image** in History. Pick a format and save a separate file. To skip the save dialog, turn on **Save to Pictures** before choosing the format. The option applies to standard exports until you turn it off or quit BNO. Repeated exports keep both copies under **Pictures/BNO**. Conversion runs in the background. Standard exports omit generation settings and keep the original PNG in History.
 
 | Format | Use |
 | --- | --- |
@@ -96,3 +102,19 @@ Three sequential Linux CPU runs of the pinned CLI on an AMD EPYC 9V74 host with 
 The local SD 1.5 smoke test used a 128 × 128 canvas and two steps to exercise the integration, with no subjective quality assessment. The Civitai adapter changed the output at a fixed seed. The engine reported applying 216 adapter tensors in the text encoder and 576 in the diffusion model. A masked image pass changed pixels on the selected side and preserved every pixel on the protected side. YOLOv8n found a face in a generated adult portrait and returned no boxes for the landscape test. Both detector downloads passed verification. The hand detector ran on the same landscape and returned no boxes. Positive hand detection, detector accuracy, SDXL generation and accelerated GPU paths remain unmeasured.
 
 The 0.2 development checks used the pinned Linux x64 CPU renderer. A four-step 128 × 128 SD 1.5 LCM run applied all 834 adapter tensors. A separate two-step render ran one more step at 192 × 192. ControlNet loaded all 340 tensors from the pinned SD 1.5 Canny conversion and produced a 128 × 128 image. RealESRGAN x4plus enlarged a 128 × 128 image to 512 × 512. The Rust integration test `face_after_render_and_preserve_original` ran a 256 × 256 SD 1.5 image edit from the portrait fixture, detected a face and ran a masked refinement. It verified an unchanged corner and a changed result alongside a separate original. Other checks exercised legacy jobs, cancellation, family conflicts, output limits, control arguments, local resampling and preview isolation. The tests measure functional behavior. SDXL LCM, GPU timing and visual quality still require evaluation. Test weights and images remain outside the repository.
+
+## Welcome and choice
+
+**Set up for me** is optional. Choose Anime, Photos or Illustration. The first suggestion uses SD 1.5 on machines reporting less than 8 GiB free graphics memory or where that figure is unavailable. You can choose SDXL instead. BNO checks enabled Civitai sources for monthly downloads and tries known versions when a search has no suitable results. The goal tags and model names go to the provider. The prompt stays on your device.
+
+Review the model, optional LoRA, size, folder and creator terms before confirming. The selected folder receives a BNO directory with Checkpoints and LoRAs subfolders. BNO verifies each installed file before adding it to Create. Edit your prompt while the queue runs. If you select other models in the meantime, BNO keeps your selection. If the base download fails, the dependent LoRA is canceled. See Queue for details.
+
+Recommendations use stricter compatibility criteria than manual selections. Discover and Add folder remain available. You can choose related LoRAs or files with missing metadata. Across different architectures, use **Try anyway** to acknowledge the risk for that pairing. A LoRA may have a weaker effect, have no effect or fail to load. BNO still verifies downloads and a render still requires the files the engine needs.
+
+## Variations
+
+Highlight words in the positive prompt, then open **Variations** or press Ctrl+Shift+G. Type each replacement on its own line. If the words occur more than once, check the occurrence. Review the resulting prompts before generating. BNO never chooses replacement text for you. A set contains at most 12 images. Seeds and LoRA strength have their own comparison modes.
+
+Locked values come from when you opened Variations. Unlock a setting to follow subsequent changes in Create. Locking composition keeps the sampling settings, source image and effects. A different prompt can change the layout even at the same seed. Each render has its own recipe in History. BNO estimates time from at least two comparable completed runs and queues one render at a time.
+
+Ctrl+Enter starts a render in Create. Ctrl+S exports a PNG of the selected result in Create or History. Use Export to choose another format.

@@ -2,6 +2,8 @@
 
 Open **Train** and choose an ordinary folder containing at least three PNG, JPEG or WebP files. Keep the images directly inside the folder. A name like `Cloud studies` works. The original directory stays untouched. The app reads image dimensions and matching UTF-8 `.txt` files, skips subfolders and links, and warns about unreadable images, crops or missing captions.
 
+In 0.3.0, selecting a local training base displays the temporary disk space for a private copy against the available space in the workspace. Allow additional space for saved checkpoints and samples. Use **Check again** after reconnecting a drive or freeing space. Queue reports the copy size and progress before training steps begin.
+
 ## Pick a goal
 
 Each goal uses the same attention LoRA trainer. The choice changes the initial trigger, suggestions, settings and test prompt. A custom trigger stays in place.
@@ -31,13 +33,29 @@ The [v2 worker](ENGINE.md) is the default for Windows x64 and Linux glibc x64. I
 - **Focus on subject** gives the trainer a loss mask. It uses transparency or a plain background when possible. For complex scenes it falls back to soft emphasis around your focal point. Check the focus on each image.
 - **Reuse image and text encodings** starts enabled for v2. Matching data in `runs/.encodings-v2` saves work across runs. Keep this cache private and retain it when resuming. See [cache validity and storage](ENGINE.md#caching-and-recovery).
 
+## Choose the training base
+
+Local checkpoint selection is available in 0.3.0. Earlier versions use standard weights for the selected family.
+
+Open **Train → Training base**. The name shown here identifies the weights the trainer will use.
+
+- **Create** follows the current supported checkpoint until you pin a different choice. This is the default for new projects. Without a selection in Create, a new project starts with a standard base.
+- **Choose file** opens a local SafeTensors checkpoint. Selecting an indexed file in the list also pins it to this project.
+- **Standard** uses the trainer's usual weights for SD 1.5, SD 2.1 or SDXL. Existing projects keep their previous standard selection. Select **Create** from the menu to follow the current model.
+
+A local base requires the BNO v2 trainer and one complete, original layout `.safetensors` file with the UNet, VAE and text encoder weights. SDXL needs both text encoders. The supported storage formats are FP16, BF16 and FP32. Separate VAE overrides from Create apply only to generation. Use standard SD 1.5 or SDXL noise prediction, or SD 2.1 velocity prediction. Check the model card before starting. BNO checks declared prediction types and component shapes, but missing metadata can leave the training objective ambiguous. Avoid distilled, accelerated, inpainting and refiner variants. LoRAs, GGUF, pickle files and incomplete checkpoints cannot serve as local training bases.
+
+The trainer prepares a private copy in the run folder. Allow roughly the size of the checkpoint in temporary free space, plus room for training data and outputs. The app removes the copy when the worker exits normally or is canceled. A crash can leave a `.local-base-*` folder in the affected run. The first use may download a verified [CLIP L tokenizer](https://huggingface.co/openai/clip-vit-large-patch14/tree/32bd64288804d66eefd0ccbe215aa642df71cc41) and, for SDXL, a [CLIP G tokenizer](https://huggingface.co/laion/CLIP-ViT-bigG-14-laion2B-39B-b160k/tree/743c27bd53dfe508a0ade0f50698f99b39d03bec). Each is about 2.2 MB. Review the checkpoint and tokenizer terms first.
+
+Each queued job keeps its choice. BNO checks the indexed file size and modification time when available, computes SHA-256 during preparation and compares any known file digest. If the selected file fails validation, the job stops. Reconnect the drive or choose the file again. New runs record the local digest or standard family in `training-base.txt`. Keep that file with the run for resume checks. Older runs without this record still use the worker's usual checks.
+
 ## Compare checkpoints
 
-In **Checkpoint samples**, enable **Render after training** and choose a compatible installed checkpoint. That checkpoint only renders the comparisons. BNO queues them after the trainer finishes. Each saved step and the final LoRA get the same test scene, seed and strength. The final LoRA gets a second scene for the chosen goal. Open results in History to compare. A warning about a close visual match to a training image is a reason to inspect the sample. This similarity check cannot establish overfitting and will never stop a run.
+In **Checkpoint samples**, enable **Render after training** and choose a compatible installed checkpoint. Comparison images default to the selected local training base. Choosing a different checkpoint here changes only the renders. BNO queues them after the trainer finishes. Each saved step and the final LoRA get the same test scene, seed and strength. The final LoRA gets a second scene for the chosen goal. Open results in History to compare. A warning about a close visual match to a training image is a reason to inspect the sample. This similarity check cannot establish overfitting and will never stop a run.
 
 ## Run training
 
-1. Select **SD 1.5**, **SD 2.1** or **SDXL**. Training uses the worker's standard base for that family. Choosing a specific local checkpoint in Create does not change the training base. See the source and licensing information below before starting.
+1. Check the filename or standard family in **Training base**. Review the source and licensing information before starting.
 2. Enter a short trigger such as `in cloudglass style`. With **Use per-image captions** enabled on the managed Bop trainer, `sky.jpg` can use `sky.txt`. The trigger comes first and is added only if the caption does not already begin with it. Missing or unusable captions fall back to the trigger. Without that option the entire set shares the trigger.
 3. Check the crop and step count. Preparation applies image orientation, crops around your chosen focal point, composites transparency on white and resizes with Lanczos. Wide subjects may lose important details at the edges. Select a thumbnail to move the crop or exclude an image. BNO reuses prepared images when the source content, crop and resolution match. These local copies remain under <code>runs/.prepared-v1</code> and can be cleared while BNO is closed. The worker sees one staged copy per image. The app removes these temporary files after completion or cancellation. A hard crash can leave temporary files under the local run directory.
 4. Choose repeats. For example, nine images and ten repeats give 90 optimizer steps. A higher count can overfit. A larger rank adds capacity and costs memory. The displayed memory budget is a rough estimate and does not measure device allocations. Start small if memory is tight.
@@ -50,9 +68,9 @@ In **Checkpoint samples**, enable **Render after training** and choose a compati
 
 For SD 1.5, the optional **Prepare training files** action in Setup downloads the pinned tokenizer, VAE, text encoder and UNet used in the Linux test. Review the linked terms first. The app checks the size and SHA-256 of all four files and stores them under `training-base` in its own data directory. Its queue supports cancellation and retry using HTTP ranges for these components. A failed hash check keeps the partial file out of service. Rerunning setup verifies completed components again. If you already have these weights in a shared Hugging Face cache, you can skip this action to avoid another copy.
 
-Once complete, the app directs SD 1.5 training jobs to this cache through `PLAKAT_CACHE_DIR`. The user's global Hugging Face settings and files remain untouched. SDXL and SD 2.1 continue to use the trainer's normal Hub client.
+Once complete, the app directs standard SD 1.5 training jobs to this cache through `PLAKAT_CACHE_DIR`. The user's global Hugging Face settings and files remain untouched. Standard SDXL and SD 2.1 continue to use the trainer's normal Hub client. A local checkpoint takes precedence over this prepared cache.
 
-## Weight sources and privacy
+## Standard weight sources and privacy
 
 | Family | Upstream weights |
 | --- | --- |
@@ -63,6 +81,18 @@ Once complete, the app directs SD 1.5 training jobs to this cache through `PLAKA
 Without a prepared cache, the local worker uses [Plakat's Hugging Face aliases](https://github.com/vulogov/plakat/blob/a7c8622dda893a3ce406f8ea1f951c658cc7fb13/src/hf/mod.rs), including a fallback [CLIP tokenizer](https://huggingface.co/openai/clip-vit-large-patch14). It retrieves uncached components on first use. Reserve several GB of disk space for the selected base and extra space for the image cache and checkpoints. Upstream resolves current Hugging Face revisions. Model weights are separate from the pinned worker source and release checksums. Do not share private logs. The trainer receives the trigger and paths as local process arguments.
 
 **Export dataset.toml** creates a dataset config for [Kohya sd-scripts](https://github.com/kohya-ss/sd-scripts/blob/88ff6b5391e89822d0463df8769591273d0d28b1/docs/config_README-en.md). It records the original folder path, `num_repeats`, `caption_extension`, resolution and a trigger as `class_tokens`. That tool uses the trigger only if the caption file is absent and may use different image preprocessing. Exporting the config does not invoke Python.
+
+## Local component verification
+
+The adapter in [checkpoint.rs](../src/training/checkpoint.rs) targets the [pinned Plakat loader](https://github.com/vulogov/plakat/blob/a7c8622dda893a3ce406f8ea1f951c658cc7fb13/src/pipelines/sd_core.rs) and hf-hub 0.4.3. It scopes `PLAKAT_CACHE_DIR` to one child, splits combined OpenCLIP attention projections, transposes the CLIP G text projection and supplies the file's own VAE even at the SDXL GPU lookup path. Check that the embedded VAE supports the chosen precision before GPU use. No global Hub files are replaced.
+
+[Layout signatures](../src/training/checkpoint/layout.rs) use SHA-256 of UTF-8 lines sorted by tensor name. Each line contains the name, a colon, decimal dimensions separated by commas and a final LF. Exclude the unused CLIP position IDs and normalize VAE attention names to the linear projection names. Component references are [SD 1.5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/tree/451f4fe16113bff5a5d2269ed5ad43b0592e9a14), [SD 2.1](https://huggingface.co/nlightcho/stable-diffusion-2-1/tree/68d62ebd0e6d2cb9792299c284651a4b7c29f56e) and [SDXL 1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/tree/462165984030d82259a11f4367a4eed129e94a7b). These signatures identify structural compatibility. The full local file hash identifies the weights.
+
+The optional offline checks use `cargo test --locked --offline --lib TEST_NAME -- --ignored`. Supply only approved local fixtures. These tests prepare files without starting a trainer.
+
+- `published_layouts` reads raw SafeTensors header JSON files from `BNO_LAYOUTS`. Use `anim.json` from [Animagine XL 4.0 Opt](https://huggingface.co/cagliostrolab/animagine-xl-4.0/tree/2b7c1b397761bf5bd3cc42e5b39ec99314a75a96), `v15.json` from the SD 1.5 single file, and the reference components as `{sdxl,sd15}-{unet,vae,text_encoder}.json` plus `sdxl-text_encoder_2.json`.
+- `real_sd15_component_bytes` needs `BNO_SINGLE_FILE` for the complete SD 1.5 file, `BNO_TOKENIZER` for the pinned CLIP L JSON and at least 2.2 GB of scratch space.
+- `synthetic_sdxl_snapshot` uses a sparse file on Unix, `BNO_TOKENIZER`, `BNO_LAYOUTS/anim.json` and the pinned CLIP G JSON as `BNO_LAYOUTS/bigg.json`. Allow 7 GB of temporary space.
 
 ## Native engine and build
 

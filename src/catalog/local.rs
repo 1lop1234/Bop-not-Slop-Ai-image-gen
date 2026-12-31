@@ -13,13 +13,22 @@ use walkdir::WalkDir;
 fn family_hint(name: &str) -> Option<&'static str> {
     let name = name.to_ascii_lowercase();
     [
+        ("sdxs", "SDXS"),
         ("illustrious", "Illustrious"),
+        ("noobai", "NoobAI"),
+        ("noob-ai", "NoobAI"),
         ("pony", "Pony"),
+        ("sd_xl", "SDXL 1.0"),
+        ("sd-xl", "SDXL 1.0"),
+        ("sd xl", "SDXL 1.0"),
         ("stable-diffusion-xl", "SDXL 1.0"),
         ("sdxl", "SDXL 1.0"),
         ("stable-diffusion-v1", "SD 1.5"),
         ("sd_v1", "SD 1.5"),
         ("sd1.5", "SD 1.5"),
+        ("sd 1.5", "SD 1.5"),
+        ("sd-1.5", "SD 1.5"),
+        ("sd_1.5", "SD 1.5"),
         ("sd15", "SD 1.5"),
         ("stable-diffusion-v2", "SD 2.1"),
         ("sd_v2", "SD 2.1"),
@@ -31,7 +40,9 @@ fn family_hint(name: &str) -> Option<&'static str> {
         ("qwen-image", "Qwen"),
     ]
     .into_iter()
-    .find_map(|(key, family)| name.contains(key).then_some(family))
+    .find_map(|(key, family)| {
+        (name.contains(key) && !(key == "pony" && name.contains("ponytail"))).then_some(family)
+    })
 }
 
 /// Bound header allocation independently of the weight file size. Safetensors'
@@ -73,7 +84,7 @@ fn labels(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>, Credits)> {
+pub(crate) fn tensor_header(file: &mut File, bytes: u64) -> Result<Metadata> {
     file.rewind()?;
     let mut len = [0; 8];
     file.read_exact(&mut len)?;
@@ -90,6 +101,11 @@ fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str
         metadata.data_len() as u64 == bytes - len - 8,
         "File length does not match tensor metadata."
     );
+    Ok(metadata)
+}
+
+fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>, Credits)> {
+    let metadata = tensor_header(file, bytes)?;
     let get = |key: &str| metadata.metadata().as_ref()?.get(key).map(String::as_str);
     let mut family = [
         "ss_base_model_version",
@@ -120,7 +136,13 @@ fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str
             {
                 Some("SDXL 1.0")
             } else if key.ends_with("attn2.to_k.weight")
+                || key.ends_with("attn2.to_v.weight")
                 || key.ends_with("attn2_to_k.lora_down.weight")
+                || key.ends_with("attn2_to_v.lora_down.weight")
+                || key.ends_with("attn2.to_k.lora_A.weight")
+                || key.ends_with("attn2.to_v.lora_A.weight")
+                || key.ends_with("attn2.to_k.lora_down.weight")
+                || key.ends_with("attn2.to_v.lora_down.weight")
             {
                 match info.shape.last() {
                     Some(768) => Some("SD 1.5"),
@@ -168,7 +190,7 @@ fn gguf(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>)> {
     Ok((Kind::Checkpoint, None))
 }
 
-pub(super) fn modified_ms(file: &File) -> Option<u64> {
+pub(crate) fn modified_ms(file: &File) -> Option<u64> {
     file.metadata()
         .ok()?
         .modified()
@@ -269,18 +291,29 @@ fn deduplicate(mut models: Vec<Model>) -> Result<Vec<Model>> {
 /// Index in place. Never follow nested symlinks, execute a pickle, unpack a
 /// downloaded archive or rename an input file. A bad file cannot block siblings.
 pub fn scan(path: &Path) -> Result<Vec<Model>> {
+    scan_report(path).map(|(items, _)| items)
+}
+
+pub fn scan_report(path: &Path) -> Result<(Vec<Model>, Vec<String>)> {
     let root = path.canonicalize().context("Cannot open model location.")?;
     if root.is_file() {
-        return Ok(vec![local(&root)?]);
+        return Ok((vec![local(&root)?], vec![]));
     }
     ensure!(root.is_dir(), "Choose a model file or directory.");
     let mut entries = Vec::new();
-    let mut error = None;
+    let mut warnings = Vec::new();
+    let mut count = 0usize;
+    let mut warn = |detail: String| {
+        count += 1;
+        if warnings.len() < 4 {
+            warnings.push(detail);
+        }
+    };
     for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
         let e = match entry {
             Ok(e) => e,
             Err(e) => {
-                error.get_or_insert(e.into());
+                warn(e.to_string());
                 continue;
             }
         };
@@ -296,14 +329,16 @@ pub fn scan(path: &Path) -> Result<Vec<Model>> {
         match local(path) {
             Ok(model) => entries.push(model),
             Err(e) => {
-                error.get_or_insert(e.context(format!("Cannot index {}", path.display())));
+                warn(format!("{} · {e:#}", path.display()));
             }
         }
     }
-    if entries.is_empty()
-        && let Some(err) = error
-    {
-        return Err(err);
+    if count > 0 {
+        let noun = if count == 1 { "entry" } else { "entries" };
+        warnings.insert(0, format!("Skipped {count} unreadable {noun}"));
+        if entries.is_empty() {
+            bail!("{}", warnings.join("\n"));
+        }
     }
-    deduplicate(entries)
+    Ok((deduplicate(entries)?, warnings))
 }

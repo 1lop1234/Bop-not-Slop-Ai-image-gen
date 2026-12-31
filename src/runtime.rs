@@ -63,7 +63,10 @@ impl Task {
                 },
                 g.prompt.chars().take(40).collect::<String>()
             ),
-            Self::Train(t) => format!("Train  /  {}", t.trigger),
+            Self::Train(t) => match t.checkpoint.as_ref().and_then(|p| p.file_name()) {
+                Some(name) => format!("Train  /  {}  ·  {}", t.trigger, name.to_string_lossy()),
+                None => format!("Train  /  {}", t.trigger),
+            },
             Self::Download(m) => format!("Install  /  {}", m.name),
             Self::Weight(name) => format!("Get  /  {name}"),
             Self::AutoRenderer => "First setup  /  Renderer".into(),
@@ -90,6 +93,10 @@ pub enum Status {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
+    #[serde(default)]
+    pub variation_group: Option<u64>,
+    #[serde(default)]
+    pub model_directory: Option<PathBuf>,
     pub task: Task,
     pub status: Status,
     pub note: String,
@@ -101,6 +108,8 @@ impl Job {
         Self {
             id: stamp().max(jobs.last().map_or(1, |j| j.id.saturating_add(1))),
             task,
+            variation_group: None,
+            model_directory: None,
             status: Status::Waiting,
             note: String::new(),
             millis: 0,
@@ -129,6 +138,8 @@ pub struct Completion {
     pub models: Vec<Model>,
 }
 pub enum Event {
+    Saving,
+    BaseCopy(u64, u64),
     Progress(u64, u64, Option<Duration>),
     Finished(Result<Completion>, u64),
 }
@@ -165,6 +176,8 @@ pub struct Active {
     pub cancel: Arc<AtomicBool>,
     pub progress: (u64, u64),
     pub remaining: Option<Duration>,
+    pub saving: bool,
+    pub copying_base: bool,
     pub start: Instant,
 }
 
@@ -187,22 +200,46 @@ impl Active {
         let flag = cancel.clone();
         let id = job.id;
         let task = job.task.clone();
+        let location = (
+            id,
+            job.model_directory
+                .clone()
+                .unwrap_or_else(|| root.join("models")),
+        );
         let start = Instant::now();
         thread::spawn(move || {
             let mut last = None;
-            let mut clock = matches!(task, Task::Train(_)).then(StepClock::default);
-            let report = |done, total| {
+            let rendering = matches!(task, Task::Generate(..));
+            let mut clock =
+                matches!(task, Task::Train(_) | Task::Generate(..)).then(StepClock::default);
+            let report = |done, total, copying: bool| {
                 if done == total
+                    || done == 0
                     || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(75))
                 {
                     let now = Instant::now();
-                    let remaining = clock.as_mut().and_then(|c| c.remaining(done, total, now));
-                    let _ = tx.send(Event::Progress(done, total, remaining));
+                    let event = if rendering && total == 0 {
+                        Event::Saving
+                    } else if copying {
+                        Event::BaseCopy(done, total)
+                    } else {
+                        let remaining = clock.as_mut().and_then(|c| c.remaining(done, total, now));
+                        Event::Progress(done, total, remaining)
+                    };
+                    let _ = tx.send(event);
                     last = Some(now);
                     wake();
                 }
             };
-            let result = execute(task, &root, id, workers, token.as_deref(), &flag, report);
+            let result = execute(
+                task,
+                &root,
+                location,
+                workers,
+                token.as_deref(),
+                &flag,
+                report,
+            );
             let _ = tx.send(Event::Finished(result, start.elapsed().as_millis() as u64));
             wake();
         });
@@ -211,6 +248,8 @@ impl Active {
             rx,
             cancel,
             progress: (0, 0),
+            saving: false,
+            copying_base: false,
             remaining: None,
             start,
         }
@@ -232,15 +271,15 @@ pub fn render(
 fn execute(
     task: Task,
     root: &Path,
-    id: u64,
+    (id, models): (u64, PathBuf),
     workers: Workers,
     token: Option<&str>,
     cancel: &AtomicBool,
-    mut report: impl FnMut(u64, u64),
+    mut send: impl FnMut(u64, u64, bool),
 ) -> Result<Completion> {
+    let mut report = |done, total| send(done, total, false);
     let runs = root.join("runs");
     let engines = root.join("engines");
-    let models = root.join("models");
     for p in [&runs, &engines, &models] {
         fs::create_dir_all(p)?;
     }
@@ -259,7 +298,11 @@ fn execute(
             let starter = generation::starter_weights()
                 .into_iter()
                 .chain(generation::lcm_weights())
-                .chain([generation::esrgan_weight(), generation::canny_weight()])
+                .chain([
+                    generation::esrgan_weight(),
+                    generation::canny_weight(),
+                    generation::character_weight(),
+                ])
                 .find(|w| w.name == name)
                 .context("Unknown weight preset")?;
             let path = generation::install_weight(&starter, &models, cancel, report)?;
@@ -305,10 +348,18 @@ fn execute(
             generation::persistent::release();
             let dir = runs.join(id.to_string());
             fs::create_dir_all(&dir)?;
-            let mut prepared = training::prepare_cancelable(&t, &workers.trainer, &dir, cancel)?;
+            let mut prepared = training::prepare_with_progress(
+                &t,
+                &workers.trainer,
+                &dir,
+                cancel,
+                &mut |done, total| send(done, total, true),
+            )?;
+            send(0, 0, false);
+            let mut report = |done, total| send(done, total, false);
             prepared.command.current_dir(&dir);
             let cache = root.join("training-base");
-            if t.base == "sd15" && training::cache::ready(&cache) {
+            if t.checkpoint.is_none() && t.base == "sd15" && training::cache::ready(&cache) {
                 prepared.command.env("PLAKAT_CACHE_DIR", &cache);
             }
             run(

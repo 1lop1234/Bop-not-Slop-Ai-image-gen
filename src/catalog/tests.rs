@@ -162,7 +162,9 @@ fn nested_library_deduplicates_only_identical_weights() -> Result<()> {
     fs::write(path.join("old.ckpt"), &data)?;
     fs::write(nested.join("unfinished.safetensors"), &data[..80])?;
     fs::write(path.join("hidden.part"), &data)?;
-    let mut models = scan(path)?;
+    let (mut models, warnings) = scan_report(path)?;
+    assert!(warnings[0].contains("Skipped 1"));
+    assert!(warnings[1].contains("unfinished.safetensors"));
     assert_eq!(models.len(), 3);
     assert_eq!(models.iter().filter(|m| m.kind == Kind::Lora).count(), 2);
     assert!(models.iter().all(|m| m.family == "SDXL 1.0"));
@@ -835,5 +837,45 @@ fn catalog_chips_use_explicit_metadata_without_exposing_training_tags() -> Resul
     assert_eq!(item.triggers, ["alpha", "beta"]);
     assert!(item.matches("#ink") && item.matches("@atelier"));
     assert!(!item.matches("caption"));
+    Ok(())
+}
+
+#[test]
+fn family_hints_include_kohya_and_peft_adapters() -> Result<()> {
+    let dir = tempdir()?;
+    for (index, (key, size, metadata, expected)) in [
+        ("unet.block.attn2.to_v.lora_A.weight", 2048, "", "SDXL 1.0"),
+        ("unet.block.attn2.to_k.lora_A.weight", 768, "", "SD 1.5"),
+        (
+            "lora_unet_block_attn2_to_v.lora_down.weight",
+            1024,
+            "",
+            "SD 2.1",
+        ),
+        (
+            "lora_unet.foo.lora_up.weight",
+            1,
+            "sd_xl_base_1.0",
+            "SDXL 1.0",
+        ),
+        ("lora_unet.foo.lora_up.weight", 1, "noobai-xl", "NoobAI"),
+        ("lora_unet.foo.lora_up.weight", 1, "Ponytail", "Unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let header = serde_json::to_vec(&json!({
+            "__metadata__":{"ss_base_model_version":metadata},
+            key: {"dtype":"F32","shape":[1,size],"data_offsets":[0,4*size]}
+        }))?;
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend(header);
+        data.resize(data.len() + 4 * size, 0);
+        let path = dir.path().join(format!("sample-{index}.safetensors"));
+        fs::write(&path, data)?;
+        let parsed = scan(&path)?;
+        assert_eq!(parsed[0].kind, Kind::Lora);
+        assert_eq!(parsed[0].family, expected);
+    }
     Ok(())
 }

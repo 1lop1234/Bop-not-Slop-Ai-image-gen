@@ -443,6 +443,41 @@ pub fn canny_weight() -> Starter {
     }
 }
 
+pub fn character_weight() -> Starter {
+    let repository = "h94/IP-Adapter";
+    let revision = "018e402774aeeddd60609b4ecdb7e298259dc729";
+    let file = Package {
+        name: "ip-adapter_sdxl_vit-h.safetensors",
+        size: 698_391_064,
+        sha256: "ebf05d918348aec7abb02a5e9ecef77e0aaea6914a5c4ea13f50d45eb1681831",
+    };
+    Starter {
+        name: "IP-Adapter · SDXL ViT-H".into(),
+        bytes: file.size,
+        license: "Apache 2.0".into(),
+        source: format!("https://huggingface.co/{repository}/tree/{revision}"),
+        repository,
+        revision,
+        file,
+    }
+}
+
+impl Starter {
+    fn download_url(&self) -> String {
+        let remote = match self.repository {
+            repo if repo.starts_with("latent-consistency/") => {
+                "pytorch_lora_weights.safetensors".into()
+            }
+            "h94/IP-Adapter" => format!("sdxl_models/{}", self.file.name),
+            _ => self.file.name.into(),
+        };
+        format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            self.repository, self.revision, remote
+        )
+    }
+}
+
 pub fn install_weight(
     starter: &Starter,
     root: &Path,
@@ -469,17 +504,8 @@ pub fn install_weight(
         .context("An existing file has different contents. Choose a different folder.")?;
         return Ok(path);
     }
-    let remote = if starter.repository.starts_with("latent-consistency/") {
-        "pytorch_lora_weights.safetensors"
-    } else {
-        file.name
-    };
-    let url = format!(
-        "https://huggingface.co/{}/resolve/{}/{}",
-        starter.repository, starter.revision, remote
-    );
     let response = http()?
-        .get(url)
+        .get(starter.download_url())
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.without_url())
@@ -500,6 +526,25 @@ pub fn install_weight(
 mod tests {
     use super::*;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn nested_model_assets_stay_in_the_selected_folder() {
+        let adapter = character_weight();
+        assert!(!adapter.file.name.contains(['/', '\\']));
+        assert_eq!(
+            adapter.download_url(),
+            "https://huggingface.co/h94/IP-Adapter/resolve/018e402774aeeddd60609b4ecdb7e298259dc729/sdxl_models/ip-adapter_sdxl_vit-h.safetensors"
+        );
+        for w in lcm_weights() {
+            assert!(
+                w.download_url()
+                    .ends_with("/pytorch_lora_weights.safetensors")
+            );
+        }
+        for w in starter_weights() {
+            assert!(w.download_url().ends_with(w.file.name));
+        }
+    }
 
     #[test]
     fn packages_are_pinned_to_platform() {

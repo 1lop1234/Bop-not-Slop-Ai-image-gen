@@ -22,7 +22,7 @@ impl Availability {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Filters {
     pub included: Vec<String>,
     pub excluded: Vec<String>,
@@ -58,6 +58,18 @@ impl Filters {
                 .to_owned(),
             tags: self.included.clone(),
             any: self.any && self.included.len() > 1,
+        }
+    }
+
+    pub(super) fn include_tag(&mut self, word: &str, exclude: bool) {
+        let key = normalized(word);
+        let existing = if exclude {
+            &self.excluded
+        } else {
+            &self.included
+        };
+        if !existing.contains(&key) {
+            self.toggle(word, exclude);
         }
     }
 
@@ -170,7 +182,7 @@ fn chips(
 }
 
 impl Studio {
-    pub(super) fn current_checkpoint(&self) -> Option<&Model> {
+    pub(crate) fn current_checkpoint(&self) -> Option<&Model> {
         let path = &self.s.gen_settings.model;
         if path.as_os_str().is_empty() {
             return None;
@@ -183,9 +195,6 @@ impl Studio {
     pub(crate) fn browse_loras(&mut self) {
         self.clear_filters();
         self.kind = Kind::Lora;
-        self.browser.refine.compatible = self
-            .current_checkpoint()
-            .is_some_and(|m| m.compatible(m) == Some(true));
         self.s.page = Page::Library;
     }
 
@@ -194,6 +203,7 @@ impl Studio {
             .current_checkpoint()
             .filter(|m| m.compatible(m) == Some(true))
             .map(|m| format!("{} · {}", m.name, m.family));
+        let before = self.browser.refine.remote();
         let f = &mut self.browser.refine;
         let mut changed = false;
         if self.kind != Kind::Checkpoint {
@@ -206,7 +216,7 @@ impl Studio {
             let compatible = ui
                 .add_enabled(
                     base.is_some() || f.compatible,
-                    Checkbox::new(&mut f.compatible, "Compatible LoRAs"),
+                    Checkbox::new(&mut f.compatible, "Exact matches only"),
                 )
                 .on_hover_text(&tooltip)
                 .on_disabled_hover_text(tooltip);
@@ -282,9 +292,10 @@ impl Studio {
             if enter || Icon::Add.button(ui, "Apply tag").clicked() {
                 let text = std::mem::take(&mut f.tag_text);
                 for tag in text.split(',') {
-                    f.toggle(tag, f.negate);
+                    f.include_tag(tag, f.negate);
                 }
                 changed = true;
+                submit |= enter && remote;
                 input.request_focus();
             }
         });
@@ -337,19 +348,26 @@ impl Studio {
         }
         self.browser.scroll_top |= changed;
         if remote {
-            submit|=Icon::Search.full(ui,"Search online").on_hover_text("Search enabled catalogs with your current text, creator and tags. Exclusions stay local.").clicked();
+            if !self.local_search() {
+                submit |= Icon::Search.full(ui, "Search online")
+                    .on_hover_text("Search enabled catalogs with your current text, creator and tags. Exclusions stay local.").clicked();
+            }
         } else if self.kind == Kind::Lora && Icon::Search.full(ui, "Discover LoRAs").clicked() {
             self.s.page = Page::Discover;
             self.browser.refine.local = false;
             self.browser.refine.availability = Availability::Any;
             self.browser.scroll_top = true;
+            submit = true;
         }
         if submit {
-            self.fetch_feed(false);
+            self.commit_search(true);
+        } else if before != self.browser.refine.remote() {
+            self.defer_search();
         }
     }
 
     pub(super) fn active_filters(&mut self, ui: &mut Ui, col: Color32) {
+        let before = self.browser.refine.remote();
         let f = &mut self.browser.refine;
         if !f.active() {
             return;
@@ -365,7 +383,7 @@ impl Studio {
                         changed = true;
                     }
                     if f.compatible
-                        && tag_button(ui, "Compatible LoRAs", true, col)
+                        && tag_button(ui, "Exact matches only", true, col)
                             .on_hover_text("Show all model families")
                             .clicked()
                     {
@@ -411,6 +429,9 @@ impl Studio {
                 });
             });
         self.browser.scroll_top |= changed;
+        if changed && before != self.browser.refine.remote() {
+            self.defer_search();
+        }
     }
 
     pub(super) fn detail_tags(&mut self, ui: &mut Ui, m: &Model, col: Color32) {
@@ -425,6 +446,8 @@ impl Studio {
                 !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)
             })
             .cloned();
-        self.browser.scroll_top |= chips(ui, &mut self.browser.refine, list, col);
+        if chips(ui, &mut self.browser.refine, list, col) {
+            self.defer_search();
+        }
     }
 }

@@ -9,9 +9,11 @@ mod network;
 mod tensor;
 mod transfer;
 
-pub use local::scan;
+pub(crate) use local::{modified_ms, tensor_header};
+pub use local::{scan, scan_report};
 pub use network::{
-    Refinements, popular, preview, search, search_url, valid_model_url, valid_preview_url,
+    Refinements, monthly, popular, popular_versions, preview, search, search_url, valid_model_url,
+    valid_preview_url,
 };
 pub use transfer::{attach_file, install};
 

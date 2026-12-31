@@ -68,6 +68,21 @@ impl Format {
 
     pub fn save(self, source: &Path, chosen: &Path) -> Result<PathBuf> {
         let path = self.destination(source, chosen)?;
+        self.encode(source, path, Some(chosen))
+    }
+
+    /// Explicit quick export. Never replace other images, including concurrent exports.
+    pub fn save_copy(self, source: &Path, dir: &Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(dir).context("Could not create the BNO pictures folder")?;
+        let stem = source
+            .file_stem()
+            .context("Missing image name")?
+            .to_string_lossy();
+        let name = format!("BNO {stem}.{}", self.extensions()[0]);
+        self.encode(source, dir.join(name), None)
+    }
+
+    fn encode(self, source: &Path, path: PathBuf, chosen: Option<&Path>) -> Result<PathBuf> {
         let dir = path.parent().context("Choose an output folder.")?;
         let mut input = ImageReader::open(source)?.with_guessed_format()?;
         ensure!(
@@ -99,10 +114,27 @@ impl Format {
             out.flush()?;
         }
         tmp.as_file().sync_all()?;
-        if chosen == path {
+        if chosen == Some(path.as_path()) {
             tmp.persist(&path)?;
-        } else {
+        } else if chosen.is_some() {
             tmp.persist_noclobber(&path)?;
+        } else {
+            let stem = path
+                .file_stem()
+                .context("Missing image name")?
+                .to_string_lossy();
+            let mut candidate = path.clone();
+            for n in 2..=10_000 {
+                match tmp.persist_noclobber(&candidate) {
+                    Ok(_) => return Ok(candidate),
+                    Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        tmp = err.file;
+                        candidate = dir.join(format!("{stem} ({n}).{}", self.extensions()[0]));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            anyhow::bail!("Too many copies. Choose a different name in the save dialog.");
         }
         Ok(path)
     }
@@ -153,6 +185,26 @@ mod tests {
             assert_eq!(image::open(&path)?.to_rgba8(), frame);
         }
         assert_eq!(fs::read(&source)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn pictures_export_keeps_existing_files_and_concurrent_copies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("Pictures/BNO");
+        let source = tmp.path().join("123.png");
+        RgbImage::new(4, 4).save(&source)?;
+        let original = Format::WebP.save_copy(&source, &dir)?;
+        fs::write(&original, b"another image")?;
+        let save = || Format::WebP.save_copy(&source, &dir);
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(save);
+            (save(), first.join().unwrap())
+        });
+        let (a, b) = (a?, b?);
+        assert_ne!(a, b);
+        assert_eq!(image::open(a)?.to_rgb8(), image::open(b)?.to_rgb8());
+        assert_eq!(fs::read(original)?, b"another image");
         Ok(())
     }
 

@@ -258,10 +258,13 @@ fn single(
 ) -> Result<()> {
     active(cancel)?;
     let mut prepared = g.prepare(renderer, output)?;
+    report(0, g.steps.into());
     if !persistent::try_render(g, renderer, engines, &prepared, cancel, report)? {
         run(&mut prepared.command, cancel, progress, report)?;
     }
     active(cancel)?;
+    // An empty progress range marks the switch from sampling to saving.
+    report(0, 0);
     prepared.finish()
 }
 

@@ -2,6 +2,9 @@
 mod feed;
 mod filters;
 mod grid;
+mod search;
+#[cfg(test)]
+mod search_interaction;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -67,6 +70,7 @@ fn source_tab(ui: &mut Ui, name: &str, active: bool, color: Color32) -> Response
 
 impl Studio {
     fn toolbar(&mut self, ctx: &Context, remote: bool, wide: bool, col: Color32) {
+        let old_scope = (self.browser.source, self.local_search());
         TopBottomPanel::top("find")
             .frame(Frame::new().inner_margin(Margin::symmetric(20, 9)))
             .show(ctx, |ui| {
@@ -89,26 +93,27 @@ impl Studio {
                         field.request_focus();
                     }
                     if field.changed() {
-                        self.browser.scroll_top = true;
+                        self.defer_search();
                     }
                     let submit = field.lost_focus()
                         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                     if !self.query.is_empty() && Icon::Close.button(ui, "Clear search").clicked() {
                         self.query.clear();
-                        self.browser.scroll_top = true;
+                        self.defer_search();
+                    }
+                    let search = remote && Icon::Search.button(ui, if self.local_search() { "Apply local filters" } else { "Search enabled platforms" }).clicked();
+                    if submit || search {
+                        self.commit_search(true);
+                    } else {
+                        self.poll_search();
                     }
                     if remote {
-                        if Icon::Search
-                            .button(ui, "Search enabled platforms")
-                            .clicked()
-                            || submit
-                        {
-                            self.fetch_feed(false);
-                        }
-                        if self.pending > 0 {
-                            Icon::Busy.button(ui, "Fetching model listings…");
-                        } else if Icon::Refresh.button(ui, "Refresh listings").clicked() {
-                            self.fetch_feed(false);
+                        if self.waiting_for_search() {
+                            Icon::Busy.button(ui, "Filtering saved results. Search online after a one second pause, or press Enter now.");
+                        } else if self.fetching_matches() {
+                            Icon::Busy.button(ui, "Searching enabled platforms…");
+                        } else if !self.local_search() && Icon::Refresh.button(ui, "Refresh listings").clicked() {
+                            self.refresh_feed();
                         }
                     } else if Icon::FolderAdd.action(ui, "Add folder").clicked() {
                         self.pick(Pick::Folder);
@@ -256,6 +261,9 @@ impl Studio {
                         });
                     });
                 }
+                if old_scope != (self.browser.source, self.local_search()) && !self.local_search() {
+                    self.defer_search();
+                }
                 self.active_filters(ui, col);
             });
     }
@@ -268,6 +276,12 @@ impl Studio {
                 }
             });
         });
+        let previous = (
+            self.kind,
+            self.family.clone(),
+            self.s.discovery.enabled,
+            self.local_search(),
+        );
         section(ui, "Model type");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
@@ -315,9 +329,18 @@ impl Studio {
                     });
                 });
             }
-            ui.checkbox(&mut self.s.discovery.automatic,"Refresh automatically").on_hover_text("Refresh popular models on opening Discover when listings are older than six hours. Search text is only sent on request.");
-            if Icon::Refresh.full(ui, "Refresh").clicked() {
-                self.fetch_feed(false);
+            let mut idle = self.s.discovery.search_on_pause();
+            if ui.checkbox(&mut idle, "Search after a pause")
+                .on_hover_text("Send Discover searches to enabled platforms after one second. Turn off to search online only with Enter or Search.").changed() {
+                self.s.discovery.idle_search = Some(idle);
+                self.defer_search();
+            }
+            if ui.checkbox(&mut self.s.discovery.automatic,"Refresh automatically")
+                .on_hover_text("Refresh popular models on opening Discover when listings are older than six hours.").changed() {
+                self.s.discovery.idle_search = Some(idle);
+            }
+            if !self.local_search() && Icon::Refresh.full(ui, "Refresh").clicked() {
+                self.refresh_feed();
             }
         }
         ui.checkbox(&mut self.s.discovery.previews,"Online previews").on_hover_text("Load provider-rated safe covers for visible models. Thumbnails are cached locally.");
@@ -340,6 +363,17 @@ impl Studio {
         if Icon::Undo.full(ui, "Reset filters").clicked() {
             self.clear_filters();
         }
+        if remote
+            && previous
+                != (
+                    self.kind,
+                    self.family.clone(),
+                    self.s.discovery.enabled,
+                    self.local_search(),
+                )
+        {
+            self.defer_search();
+        }
         if Icon::FolderAdd.full(ui, "Add model folder").clicked() {
             self.pick(Pick::Folder);
         }
@@ -350,7 +384,7 @@ impl Studio {
         let remote = self.s.page == Page::Discover;
         let wide = ctx.screen_rect().width() > 1100.;
         self.toolbar(ctx, remote, wide, col);
-        let indices = self.visible();
+        let (indices, versions) = self.grouped(self.visible());
         if !indices
             .iter()
             .any(|&i| self.models[i].id() == self.s.selected)
@@ -370,12 +404,56 @@ impl Studio {
                 if wide { 307. } else { 252. },
                 "details",
                 |ui| {
-                    if let Some(m) = indices
+                    if let Some(&i) = indices
                         .iter()
-                        .map(|&i| &self.models[i])
-                        .find(|m| m.id() == self.s.selected)
-                        .map(|m| self.view_model(m))
+                        .find(|&&i| self.models[i].id() == self.s.selected)
                     {
+                        let mut m = self.view_model(&self.models[i]);
+                        if let Some(row) = versions.get(&i) {
+                            let recommended = row.iter().copied().find(|&ix| {
+                                self.view_model(&self.models[ix]).installable()
+                                    || self.models[ix].path.is_some()
+                            });
+                            ComboBox::from_id_salt("model-versions")
+                                .icon(crate::icons::combo_arrow)
+                                .width(ui.available_width())
+                                .selected_text(format!(
+                                    "{} versions · {}",
+                                    row.len(),
+                                    short(&m.version, 17)
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for &ix in row {
+                                        let v = self.view_model(&self.models[ix]);
+                                        let tag = if v.path.is_some() {
+                                            " · Installed"
+                                        } else if recommended == Some(ix) {
+                                            " · Suggested"
+                                        } else {
+                                            ""
+                                        };
+                                        let label = format!(
+                                            "{} · {}{}",
+                                            short(&v.version, 22),
+                                            v.family,
+                                            tag
+                                        );
+                                        if ui
+                                            .selectable_label(m.id() == v.id(), label)
+                                            .on_hover_text(format!(
+                                                "{} · {}\n{}",
+                                                v.version,
+                                                bytes(v.bytes),
+                                                v.license
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.s.selected = v.id().to_owned();
+                                            m = v;
+                                        }
+                                    }
+                                });
+                        }
                         self.details(ui, &m);
                     } else {
                         ui.horizontal(|ui| {
@@ -436,14 +514,31 @@ impl Studio {
                         self.right = false;
                     }
                 }
-                if map {
+                if remote && self.waiting_for_search() {
+                    ui.label(
+                        RichText::new(if indices.is_empty() {
+                            "Searching shortly  ·  Enter to search now"
+                        } else {
+                            "Local matches  ·  Enter to search now"
+                        })
+                        .size(12.)
+                        .color(MUTED),
+                    );
+                } else if self.fetching_matches() {
+                    ui.label(RichText::new("Searching platforms…").size(12.).color(col));
+                }
+                if map
+                    && !(remote
+                        && indices.is_empty()
+                        && (self.waiting_for_search() || self.fetching_matches()))
+                {
                     self.map_view(ui, &indices, remote, col);
                 } else if indices.is_empty() {
                     self.empty_view(ui, remote, col);
                 } else if self.s.view.list {
                     self.list_view(ui, &indices, focus);
                 } else {
-                    self.grid(ui, &indices, cols, focus);
+                    self.grid(ui, &indices, cols, focus, &versions);
                 }
             });
     }
@@ -556,7 +651,7 @@ impl Studio {
             {
                 if remote {
                     self.clear_filters();
-                    self.fetch_feed(false);
+                    self.refresh_feed();
                 } else {
                     self.pick(Pick::Folder);
                 }
@@ -573,7 +668,10 @@ impl Studio {
     }
 
     fn empty_view(&mut self, ui: &mut Ui, remote: bool, col: Color32) {
-        let loading = remote && self.pending > 0;
+        if self.waiting_for_search() {
+            return;
+        }
+        let loading = self.fetching_matches();
         if loading {
             grid::loading(ui, col, self.s.view.reduced);
             return;
@@ -596,7 +694,19 @@ impl Studio {
             );
             title(
                 ui,
-                if filtered {
+                if remote
+                    && !self.local_search()
+                    && self.current_listing()
+                    && self.browser.errors.iter().enumerate().any(|(i, e)| {
+                        e.is_some()
+                            && self.s.discovery.enabled[i]
+                            && self.browser.source.is_none_or(|s| s == i)
+                    })
+                {
+                    "Some platforms couldn’t be searched"
+                } else if remote && filtered && (self.local_search() || !self.current_listing()) {
+                    "No local matches"
+                } else if filtered {
                     "No matches"
                 } else if remote {
                     "Explore popular models"
@@ -604,6 +714,16 @@ impl Studio {
                     "Your collection"
                 },
             );
+            if (self.browser.refine.compatible || self.family != "All")
+                && ui
+                    .button("Show all families")
+                    .on_hover_text(
+                        "Keep the search and tags. Include uncertain and different model families.",
+                    )
+                    .clicked()
+            {
+                self.show_all_families();
+            }
             if filtered && Icon::Undo.action(ui, "Reset filters").clicked() {
                 self.clear_filters();
             }
@@ -613,25 +733,30 @@ impl Studio {
                     if Icon::Settings.action(ui, "Enable platforms").clicked() {
                         self.left = true;
                     }
-                } else if Icon::Refresh
-                    .action(
-                        ui,
-                        if filtered {
-                            "Search online"
-                        } else {
-                            "Refresh listings"
-                        },
-                    )
-                    .clicked()
+                } else if !self.local_search()
+                    && Icon::Refresh
+                        .action(
+                            ui,
+                            if filtered {
+                                "Search online"
+                            } else {
+                                "Refresh listings"
+                            },
+                        )
+                        .clicked()
                 {
-                    self.fetch_feed(false);
+                    self.commit_search(true);
                 }
                 if let Some(idx) = self.browser.source
                     && let Ok(url) = catalog::search_url(SOURCES[idx], &self.query)
                 {
                     external_link(ui, &format!("Search on {}", SOURCES[idx]), &url);
                 }
-            } else if Icon::Spark.action(ui, "Explore models").clicked() {
+            } else if Icon::Spark
+                .action(ui, "Discover models")
+                .on_hover_text("Open Discover directly from the top bar anytime.")
+                .clicked()
+            {
                 self.clear_filters();
                 self.s.page = Page::Discover;
             }
@@ -644,6 +769,13 @@ impl Studio {
         });
     }
 
+    fn show_all_families(&mut self) {
+        self.browser.refine.compatible = false;
+        self.family = "All".into();
+        if !self.local_search() {
+            self.commit_search(true);
+        }
+    }
     fn pending_model(&self, m: &Model) -> bool {
         self.s.jobs.iter().any(|job| {
             matches!(job.status, Status::Waiting | Status::Running)
@@ -696,6 +828,15 @@ impl Studio {
             });
         });
         title(ui, &short(&m.name, 62));
+        let variant = if m.version.is_empty() || m.version == m.name {
+            m.family.clone()
+        } else {
+            format!("{}  ·  {}", m.family, m.version)
+        };
+        if !variant.is_empty() {
+            ui.add(Label::new(RichText::new(&variant).size(12.).color(MUTED)).truncate())
+                .on_hover_text(&variant);
+        }
         if !m.creator.is_empty()
             && ui
                 .link(format!("@{}", short(&m.creator, 32)))
@@ -707,7 +848,7 @@ impl Studio {
             } else {
                 m.creator.clone()
             };
-            self.browser.scroll_top = true;
+            self.defer_search();
         }
         if self.s.discovery.previews
             && !m.preview.is_empty()
@@ -719,8 +860,14 @@ impl Studio {
             && let Some(base) = self.current_checkpoint()
         {
             let (label, color) = match m.compatible(base) {
-                Some(true) => ("Matching family", col),
-                Some(false) => ("Different base", Color32::LIGHT_RED),
+                Some(true) => ("Made for this model type", col),
+                Some(false) => (
+                    "Different base · may fail to load",
+                    Color32::from_rgb(255, 196, 107),
+                ),
+                None if m.compatible(m).is_some() && base.compatible(base).is_some() => {
+                    ("May work · results can vary", MUTED)
+                }
                 None => ("Compatibility unknown", MUTED),
             };
             ui.label(RichText::new(label).size(12.).color(color))
@@ -742,9 +889,17 @@ impl Studio {
                     .is_some_and(|b| m.compatible(b) == Some(false));
             if m.kind == Kind::Other {
                 hint(ui, "Component or unknown model type");
-            } else if mismatch {
-                ui.colored_label(Color32::LIGHT_RED, "Choose a compatible base in Create.");
-            } else if primary(ui, "Use in Create", col).clicked() {
+            } else if primary(
+                ui,
+                if mismatch {
+                    "Review in Create"
+                } else {
+                    "Use in Create"
+                },
+                col,
+            )
+            .clicked()
+            {
                 self.use_model(m);
             }
             ui.add(Label::new(RichText::new(filename(path)).size(12.)).truncate())
@@ -782,10 +937,6 @@ impl Studio {
         self.detail_tags(ui, m, col);
         rule(ui);
         row(ui, "Source", &m.source);
-        row(ui, "Base", &m.family);
-        if !m.version.is_empty() {
-            row(ui, "Version", &m.version);
-        }
         if m.bytes > 0 {
             row(ui, "File", &bytes(m.bytes));
         }

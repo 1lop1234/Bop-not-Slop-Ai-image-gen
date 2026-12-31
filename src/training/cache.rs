@@ -168,6 +168,31 @@ fn fetch(
     fs::rename(part, path)?;
     Ok(())
 }
+// Local SD checkpoints contain the encoders but omit the tokenizer JSON.
+// Use the exact tokenizer sources in Plakat 7.21.0, cached independently
+// from any model snapshot. No model repository is fetched for a local job.
+pub(super) fn tokenizer(root: &Path, second: bool, cancel: &AtomicBool) -> Result<PathBuf> {
+    let asset = if second {
+        (
+            "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k",
+            "743c27bd53dfe508a0ade0f50698f99b39d03bec",
+            "tokenizer.json",
+            2_224_041,
+            "b556ac8c99757ffb677208af34bc8c6721572114111a6e0aaf5fa69ff0b8d842",
+        )
+    } else {
+        FILES[0]
+    };
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .build()?;
+    fetch(&client, root, asset, cancel, |_| {})
+        .context("Cannot prepare the CLIP tokenizer for the local checkpoint")?;
+    Ok(location(root, asset))
+}
+
 pub fn install(
     root: &Path,
     cancel: &AtomicBool,

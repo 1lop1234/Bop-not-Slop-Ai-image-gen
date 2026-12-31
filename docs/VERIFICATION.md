@@ -2,6 +2,55 @@
 
 These results are from a shared Debian 13 x64 environment with a four CPU quota and 16 GiB memory limit. Other compiles and inference jobs ran concurrently. Times can vary substantially. The test machine had no GPU available for native performance measurements.
 
+## Version 0.3.0
+
+The release build passed formatting, strict Clippy and 200 default release tests with the locked Rust 1.95.0 toolchain. Eight optional checks covered first launch and offline reopening with verified components, live recommendations, four catalog feeds, Tensor version details, a live search, installing a small LoRA, rendering an original with two variations on CPU and capturing the interface at two sizes. The x64 Linux executable and Windows GUI executable passed the artifact checks and the two-entry SHA-256 manifest matched both files. Windows was cross compiled and is unsigned. Native Windows and GPU behavior remain unverified.
+
+### Development checks leading up to 0.3.0
+
+### Starter choices and Variations
+
+Local Linux x64 checks with Rust 1.95.0 and the locked dependencies passed 200 tests each in debug and release mode. The default runs omitted 37 optional tests. Strict all-target Clippy, formatting, the Windows GNU x64 release target check and whitespace checks passed. No installer or public update was produced.
+
+- The compact Welcome test opened the recommendation card and went back without starting a download. Simulated installation tests covered the chosen directory, changes made during download, stale replies and canceling the dependent LoRA after a base failure.
+- A headless interaction test selected prompt text in Create, opened Variations, checked for a blank replacement field, pasted two lines and queued two recipes. Other tests covered Unicode, repeated phrases, independent locks, time estimates, tag-preserving search expansion, provider version grouping and deliberate cross-family trials.
+- Seven optional checks ran separately. The live feeds and Tensor version checks passed. A live search for dragon reached all four platforms. The setup metadata check found a matching model and LoRA for each of the three goals on SD 1.5 and SDXL. A real small LoRA was downloaded into a temporary workspace through Queue. A local CPU run rendered an original SDXS image and two variants, then reopened the saved group. Headless UI capture produced 28 screens across 900 × 620 and 1360 × 850.
+- The recommendation test verified live catalog eligibility and metadata. The complete multi-gigabyte starter pairs were not downloaded or rendered. The Windows check was a cross compile check. Native Windows interaction, GPU behavior and native dialog recovery remain unverified in this pass.
+
+### First use and recovery pass
+
+On Debian x64 with Rust 1.95.0 and the locked dependency graph, the default and optimized suites each passed 188 tests. The 36 optional tests are excluded from that count. Formatting, strict all-target Clippy, a local Linux release build and a Windows GNU x64 release target check passed. A temporary source tree including the new Rust files passed the default tests with cached dependencies. No package was published.
+
+- Tests check a simulated released checkpoint against the selected file, reject an impostor and stale results, and hide Character reference for ordinary SDXL. There are no enabled checkpoint hashes in this build. The earlier pilot below describes a prototype.
+- Additional cases include damaged index recovery, partial folder imports, missing selected files, retry after a revoked LoRA pairing, update guards during saves, local base copy progress, concurrent lossless exports and first selection of SD 1.5.
+- Eight optional checks passed separately. They covered public feed listings and previews from all four sources, Tensor metadata, live dragon search, a real small LoRA through the queue, the GitHub update endpoint, cached training layouts, frame timing and screenshot capture. The capture waits for the asynchronous speed test invitation before rendering that fixture. The two sizes, 900 × 620 and 1360 × 850, produced 24 images.
+- Native Linux desktop use confirmed selection of a suggested model folder, manual folder drop, search on pause, filter extraction, actual generation with SDXS and SD 1.5 with a LoRA, history branches, restart and lossless WebP export. Both exported WebPs had zero different pixels from their source PNGs. The repeated SDXS branch produced a byte identical PNG. The system picker did not open in this environment. Drag and drop and Save to Pictures were used instead.
+- This pass checked the low space warning without starting training. A real Windows upgrade and restart, native picker behavior, GPU execution, and full training on a selected local base still need separate runs. CPU render times from a shared host are not hardware recommendations.
+
+### Earlier development checks
+
+The pinned Rust 1.95.0 Linux suite passed 181 default tests, with 36 opt-in tests excluded from the default run. Formatting, Clippy with warnings denied and the Windows x64 GNU release profile type check passed. The headless UI check rendered the optional welcome card and long prompts at 900 × 620 and 1360 × 850. The interaction tests covered Skip, dragging both sidebars, unknown and related LoRA selection, session-specific pairing choices and importing a mixed folder without leaving Create.
+
+The separate Linux first launch check installed the renderer automatically, requested the trainer separately and verified both paths after reopening. The live update download check fetched the published Linux app and verified its SHA-256 in temporary storage without launching it. Local fixtures tested cancellation, corrupt downloads, rollback on launch failure and launching a replacement Linux executable. A real update from one Windows client to another still needs testing. These checks did not publish a release.
+
+Additional checks covered existing workspaces, reopening Welcome, search timing, pending results and filter chips. The headless UI check also rendered the speed test invitation and search filters at both sizes. A separate live search for `dragon` returned 53 visible results with no errors from the four providers. Tensor.Art and TensorHub results cover current recommendations. A Linux CPU test rendered six temporary SDXS drafts and verified cleanup. Native Windows execution and GPU performance remain untested.
+
+### Local training base selection
+
+- The Train screen followed a local Create checkpoint at both tested sizes. Automated tests covered pinning a base, changing Create after queuing, selecting a separate comparison model, restoring a standard choice and reading preexisting jobs. Tests rejected missing or malformed files, an adapter used as a base, changed file metadata, conflicting prediction types, mismatched resume records and a legacy worker.
+- [Offline component checks](TRAINING.md#local-component-verification) matched 1,130 SD 1.5 and 2,641 SDXL names and shapes to the referenced component headers. All 1,130 SD 1.5 payloads matched a real local file byte for byte. The run digest matched an independent SHA-256 calculation.
+- A 6.94 GB sparse fixture with the Animagine XL 4.0 Opt layout and synthetic values checked attention order, projection transposition, both tokenizers, the alternate VAE path and cleanup. This verified file preparation only. Real SDXL weight conversion, SD 2.1 single file conversion, end to end training with the new selection, GPU execution and native Windows use remain unverified.
+
+### Second launch and character pilot
+
+- Six overlapping Linux launches with a held workspace lock exited successfully. Unit tests checked lock ownership through shutdown, compatibility with the earlier lock and handling of genuine filesystem errors. Windows x64 GNU type checking passed. Restoring a minimized window, flashing the taskbar and opening native file dialogs still need a Windows runtime test.
+- The egui tests covered opening and clearing the optional reference, switching checkpoints, stale dialog responses, a pending download and selecting a completed adapter. Other tests checked invalid projections, incompatible settings and the omission of private paths from recipes. The renderer validated graphs with and without character guidance, and with a LoRA. The mixed LoRA and character graph was syntax checked only.
+- A small CPU pilot used eight synthetic training crops, one reserved view from the same sheet and SD 1.5 at 128 pixels. Sixteen updates took 192.9 seconds including setup. Peak worker RSS was 4.88 GiB. The exported rank 4 adapter loaded all 384 tensors in three separate comparisons. The repeated baseline reproduced identical PNG bytes. The adapter missed the defining character traits in all three scenes.
+- Both SDXL profiles passed the native renderer preflight with Animagine XL 4.0 Opt and Classic SDXL ViT-H. Swapping adapter and checkpoint files failed validation. The original view 09 projection agreed with the renderer within 0.000001 maximum absolute difference. The eight-view fit moved a reserved drawing's projected tokens closer to the training mean. This measure cannot establish visual likeness. The weights were fetched and verified separately for the lab. The new in-app download control has been tested with simulated queue results.
+- A separate CPU trial generated three SDXL PNGs with the same prompt, seed 24821, DPM++ 2M, AYS, guidance 5.5, eight steps and 512 × 512 output. The text control took 254.67 s, a single reference took 242.98 s and the fitted reference took 292.65 s. Both references used strength 0.75. The text control had severe face distortion. The references gave clearer portraits but lost the character’s white forelock. One seed at reduced settings with concurrent CPU work cannot establish a speed or quality advantage.
+
+For opt-in verification, set `BNO_SD_CLI` to the pinned engine and run `cargo test --locked --lib check_character_script -- --ignored`. Supply local `BNO_CHECKPOINT`, `BNO_ADAPTER` and `BNO_PROFILE` paths for `local_character_preflight`. The separate `local_character_render` test also needs `BNO_PROMPT`, `BNO_SIDE`, `BNO_STEPS`, `BNO_REF_STRENGTH` and a new `BNO_OUTPUT` PNG path. Unset `BNO_PROFILE` to run the same graph without reference guidance.
+
 ## 0.2.0 release
 
 Using Rust 1.95.0, the Linux default suite passed 133 tests. Formatting and Clippy with warnings denied passed. The headless desktop check rendered the seven workspaces and a training review at 1360 × 850 and 900 × 620. These tests do not measure native Windows display behavior.

@@ -18,7 +18,7 @@ fn section_toggle(
         .on_hover_text(help);
 }
 
-fn offer(
+pub(super) fn offer(
     ui: &mut Ui,
     jobs: &[Job],
     weight: generation::Starter,

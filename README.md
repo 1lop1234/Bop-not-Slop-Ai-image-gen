@@ -1,12 +1,31 @@
 # Bop Not Slop
 
-A Rust desktop studio for finding models, making images and training LoRAs. **Version 0.2.0**. Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
+A Rust desktop studio for finding models, making images and training LoRAs. **Version 0.3.0**. Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
 
 **[Download BopNotSlop.exe for Windows x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop.exe)** · [Linux x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop-Linux-x64) · [Release notes](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/latest)
 
 ![Discover in BNO 0.2.0 before the online listings load](docs/discover.png)
 
-## What's new in 0.2.0
+## What’s new in 0.3.0
+
+BNO shows **Welcome to BNO** once for new and existing workspaces. New workspaces start in Create. Existing workspaces keep their saved page and settings. Use **Setup → Reopen welcome** to bring the card back.
+
+- Opening BNO again leaves the running session in control of its queue. On Windows, BNO tries to restore the existing window or flash its taskbar icon.
+- **Character reference** stays hidden until BNO supports a published model and you select that verified checkpoint. No model in this build enables it. Character LoRA training remains available.
+- **Set up for me** on Welcome suggests a base model and an optional LoRA for anime, photos or illustration. Review creator terms and size, choose a location and confirm once. **Choose my own** opens Discover without these recommendation limits.
+- **Variations** in Create lets you replace highlighted text with lines you type, vary a seed or compare LoRA strengths. [Preview and lock the settings](docs/GENERATION.md#variations) before queuing the set.
+- **Try the starter model** opens the model card and download size from Welcome or an empty Create page. You decide whether to download. **Queue** lets you use a completed model in Create.
+- **History** shows thumbnails and favorites. Compare images side by side or with a slider and open a saved recipe as a new branch. **Export → Save to Pictures** writes a new copy in Pictures/BNO without a file dialog.
+- BNO reports skipped files during import and preserves a damaged library index before attempting recovery. Update and restart waits for pending saves and exports.
+- **Discover** searches enabled platforms after a one second pause or immediately on Enter. Tags and creators move into removable filters below the search box. Turn off **Filters → Search after a pause** for manual searches.
+- **Test image speed** appears once in the bottom right when your engine and model are ready on supported hardware. You can also open it from **Setup → Hardware**. You choose whether to run the [CPU thread comparison](docs/HARDWARE.md) and apply a change.
+- **Add folder** and **Add file** are available under Base model and LoRA stack. BNO scans subfolders in place. Drag the inner edge of a sidebar to resize it. Each prompt scrolls separately after it reaches its height limit.
+- **Choose LoRA** searches all local LoRAs. Matching model types appear first. Related and unknown types are selectable. If the types look incompatible, review the warning and choose **Try anyway** for that pairing in this session. A renderer can still reject or ignore the weights.
+- The image engine prepares in the background. Use **Train → Install trainer** when needed. Manual engine choices are still available in Setup.
+- **Train → Training base** follows the supported checkpoint in Create for new projects. Pin a file or choose standard weights from the same menu. Local checkpoints require the v2 trainer and temporary disk space. See [local training bases](docs/TRAINING.md#choose-the-training-base).
+- **Update and restart** installs a newer stable release on supported Windows and Linux x64 systems. See [updates and recovery](docs/UPDATES.md) for the transition from 0.2.0.
+
+## Studio features
 
 BNO puts the fox, navigation and window controls directly on the background. Drag the open space along the top to move the window. Double click it to maximize or restore. Drag an edge or corner to resize.
 
@@ -16,22 +35,22 @@ BNO puts the fox, navigation and window controls directly on the background. Dra
 - [Train](docs/TRAINING.md) adds four goals, [local captioning](docs/CAPTIONING.md), dataset checks and checkpoint comparisons. Aspect ratios, subject weighting, saved encodings and full optimizer recovery require the [v2 worker](docs/ENGINE.md).
 - BNO snapshots valid settings at launch in `studio.previous.json`. If the saved workspace becomes corrupt, BNO preserves the damaged file and restores the last readable snapshot when available. Interrupted jobs wait for you to retry them. Back up your images and models separately.
 
-The app installs the new CPU trainer on supported x64 systems. See [hardware and VRAM](docs/HARDWARE.md), [development checks](docs/BUILD.md) and [verification results](docs/VERIFICATION.md).
+Install the CPU trainer from Train on supported x64 systems. See [hardware and VRAM](docs/HARDWARE.md), [development checks](docs/BUILD.md) and [verification results](docs/VERIFICATION.md).
 
-## Start here
+## Get started
 
-1. Download and open **BopNotSlop.exe**. On Linux, allow the downloaded file to run as a program first. Keep the computer online for initial setup. The studio opens immediately and queues a verified renderer and trainer in the background. You can keep browsing while they download. The queue shows download progress. Model weights are separate. No archive extraction, Python, batch file or administrator install is required. The Windows preview is unsigned.
-2. **Already have models?** Add your existing Forge folder in Library. The app reads supported SafeTensors and GGUF files in place. **Starting fresh?** Review the optional SDXS model card in Setup and download the 683 MB starter for quick drafts. It works best at 512 × 512 with one step and CFG 1. Use a standard matching base for LoRAs.
+1. Download and open **BopNotSlop.exe**. On Linux, allow the downloaded file to run as a program first. Keep the computer online for initial setup. The image engine downloads in the background. You can browse while it downloads. Open Queue to see progress or cancel. Model weights are separate. No archive extraction, Python, batch file or administrator install is required. The Windows preview is unsigned.
+2. **Already have models?** Add your existing folder in Welcome or Create. BNO reads supported SafeTensors and GGUF files in place. **Starting fresh?** Choose **Set up for me** to review a recommended set. For quick drafts, you can also download the 683 MB SDXS model in Setup. It works best at 512 × 512 with one step and CFG 1. Use a standard matching base for LoRAs.
 3. In **Create**, choose your checkpoint, write a prompt and generate. Open Queue for progress and cancellation. History saves the output and recipe locally. Use the same seed to compare changes.
-4. To train, open **Train** and choose an ordinary folder with at least three pictures. Select repeats in the interface. For SD 1.5, **Setup → Prepare training files** downloads a verified 2.14 GB training base. Other configurations fetch uncached weights through the trainer and need several GB of storage. The CPU trainer is slow and memory intensive. Read the [training guide](docs/TRAINING.md) before a large job.
+4. To train, open **Train**, install or choose a trainer and select an ordinary folder with at least three pictures. Select repeats in the interface. For SD 1.5, **Setup → Prepare training files** downloads a verified 2.14 GB training base. Other configurations fetch uncached weights through the trainer and need several GB of storage. The CPU trainer is slow and memory intensive. Read the [training guide](docs/TRAINING.md) before a large job.
 
 ## Setup and updates
 
-The studio checks GitHub Releases at launch if the last successful check was at least 24 hours ago. An open session also checks when the interval expires. A failed check leaves local work available and retries after an hour. Choose **Setup → Check now** for a manual check, or turn off **Check for updates daily**. A newer stable version shows a banner linking to the official release page. Quit the app and replace the executable when convenient. It never silently installs a new app.
+The studio checks GitHub Releases at launch if the last successful check was at least 24 hours ago. An open session also checks when the interval expires. A failed check leaves local work available and retries after an hour. Choose **Setup → Check now** for a manual check, or turn off **Check for updates daily**. From 0.3.0, **Update and restart** downloads the next stable build, verifies it and keeps a backup. Finish your jobs first. Keep the executable in a writable folder.
 
 First setup tries Vulkan where available and falls back to CPU on supported x64 hosts. You can switch to CUDA in Setup. Existing engine selections stay intact. If an installation was interrupted, open **Queue → Retry**. You can also choose **Setup → Set up missing components**. If you moved a previously selected worker, choose its new path in Setup.
 
-**Upgrading from 0.1.x**  In 0.1.1 use **Setup → Check now** to find the release. Close the old app, replace the executable and launch it under the same OS account. BNO upgrades its managed x64 CPU trainer in the background. Custom trainer paths stay selected. Keep the old folder if Setup shows an engine there, or use Setup to install a managed copy before removing it. Local settings, projects and library entries remain in the user data directory.
+**Upgrading from 0.2.0 or earlier**  Download the new app once. Finish your jobs, close the old app, replace the executable and launch it under the same OS account. BNO upgrades its managed x64 CPU trainer in the background. Custom trainer paths stay selected. Keep the old folder if Setup shows an engine there, or use Setup to install a managed copy before removing it. Local settings, projects and library entries remain in the user data directory.
 
 ## What's in the studio
 
@@ -62,7 +81,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The default build produces the studio in `target/release`. It uses the same first run setup as the downloads. To build a custom Rust training executable, use [the trainer build instructions](docs/TRAINING.md) and select the result in Setup. The Bash script is a maintainer build tool.
+The default build produces the studio in `target/release`. To build a custom Rust training executable, use [the trainer build instructions](docs/TRAINING.md) and select the result in Setup. The Bash script is a maintainer build tool.
 
 - [Update policy, downloads and checksums](docs/UPDATES.md)
 - [Checks and performance](docs/VERIFICATION.md)

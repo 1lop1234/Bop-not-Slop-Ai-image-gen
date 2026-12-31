@@ -1,6 +1,7 @@
 //! Native LoRA training. Dataset analysis reads headers, captions and candidate duplicates.
 //! Prepare and verification do disk work and belong on the worker thread.
 pub mod cache;
+mod checkpoint;
 mod engine;
 mod managed;
 pub use managed::previous_managed;
@@ -99,6 +100,12 @@ impl Preference {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckpointStamp {
+    pub bytes: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Training {
     pub folder: PathBuf,
@@ -115,8 +122,17 @@ pub struct Training {
     pub focal: BTreeMap<PathBuf, [f32; 2]>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub excluded: BTreeSet<PathBuf>,
-    /// Plakat's built-in Hugging Face aliases, not local checkpoint names.
+    /// Architecture and prediction target. The optional file below supplies the actual weights.
     pub base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_stamp: Option<CheckpointStamp>,
+    /// Only the editable project follows Create. Queue entries freeze the choice.
+    #[serde(default)]
+    pub follow_create: bool,
     pub trigger: String,
     pub captions: bool,
     pub repeats: u32,
@@ -134,8 +150,7 @@ pub struct Training {
     pub sample_prompt: String,
     pub sample_seed: u32,
     pub sample_strength: f32,
-    /// Capture a compatible local renderer checkpoint at enqueue time. Training
-    /// continues to use only the worker's three standard families.
+    /// An optional rendering override, independent of the training checkpoint.
     pub sample_model: Option<PathBuf>,
     pub lr: f64,
     pub resume: Option<PathBuf>,
@@ -152,6 +167,10 @@ impl Default for Training {
             focal: BTreeMap::new(),
             excluded: BTreeSet::new(),
             base: "sdxl".into(),
+            checkpoint: None,
+            checkpoint_sha256: None,
+            checkpoint_stamp: None,
+            follow_create: true,
             trigger: "in this style".into(),
             captions: false,
             repeats: 10,
@@ -227,6 +246,9 @@ impl Training {
     }
 
     pub fn worker_error(&self, worker: &Path) -> Option<&'static str> {
+        if self.checkpoint.is_some() && !studio_worker(worker) {
+            return Some("Select the BNO v2 trainer for a local training checkpoint.");
+        }
         if (self.masks || self.buckets) && !studio_worker(worker) {
             return Some("Select the v2 trainer or turn off aspect buckets and subject masks.");
         }
@@ -497,6 +519,7 @@ pub struct Prepared {
     pub steps: u32,
     // Dropped after the supervised child exits, including cancel and failure.
     _staging: TempDir,
+    _checkpoint: Option<TempDir>,
 }
 
 /// Make the trigger the first phrase without doubling a separate trigger tag.
@@ -521,11 +544,25 @@ pub fn prepare(settings: &Training, worker: &Path, run_dir: &Path) -> Result<Pre
     prepare_cancelable(settings, worker, run_dir, &AtomicBool::new(false))
 }
 
+pub fn scratch_bytes(checkpoint_bytes: u64) -> u64 {
+    checkpoint_bytes.saturating_add(16 * 1024 * 1024)
+}
+
 pub fn prepare_cancelable(
     settings: &Training,
     worker: &Path,
     run_dir: &Path,
     cancel: &AtomicBool,
+) -> Result<Prepared> {
+    prepare_with_progress(settings, worker, run_dir, cancel, &mut |_, _| {})
+}
+
+pub(crate) fn prepare_with_progress(
+    settings: &Training,
+    worker: &Path,
+    run_dir: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Prepared> {
     validate(settings)?;
     ensure!(
@@ -686,7 +723,9 @@ pub fn prepare_cancelable(
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
+    let checkpoint = checkpoint::prepare(settings, &dir, &mut command, cancel, progress)?;
     Ok(Prepared {
+        _checkpoint: checkpoint,
         command,
         output,
         steps,

@@ -1,5 +1,24 @@
+mod character;
+fn render_phase(a: &Active) -> &'static str {
+    let (done, total) = a.progress;
+    if a.saving {
+        "Saving image…"
+    } else if total == 0 {
+        "Preparing model…"
+    } else if done == 0 {
+        "Loading model · waiting for first step"
+    } else if done >= total {
+        "Finishing image…"
+    } else if a.remaining.is_none() {
+        "Timing first steps…"
+    } else {
+        "Generating…"
+    }
+}
 mod effects;
 pub(crate) mod memory;
+mod models;
+pub(crate) mod variations;
 use crate::{
     app::*,
     icons::{self, Icon},
@@ -7,7 +26,6 @@ use crate::{
     ui::*,
 };
 use bop_not_slop::{
-    catalog::Kind,
     export::Format,
     generation::{self, Generation},
     runtime::*,
@@ -31,6 +49,9 @@ impl Studio {
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(204.);
+                ui.checkbox(&mut self.save_to_pictures, "Save to Pictures")
+                    .on_hover_text("Choose a format to save a new copy in Pictures/BNO without a dialog. Applies until you quit.");
+                ui.separator();
                 let mut quality = self.s.jpeg_quality.unwrap_or(92).clamp(1, 100);
                 for (format, help) in [
                     (Format::Png, "Lossless. Supports transparency."),
@@ -60,13 +81,117 @@ impl Studio {
             });
     }
 
+    fn retry_mismatches(&self, job: &Job) -> Vec<(PathBuf, PathBuf, String)> {
+        let Task::Generate(g, _) = &job.task else {
+            return vec![];
+        };
+        let Some(base) = self
+            .models
+            .iter()
+            .find(|m| m.path.as_ref() == Some(&g.model))
+        else {
+            return vec![];
+        };
+        g.loras
+            .iter()
+            .filter_map(|l| {
+                let model = self
+                    .models
+                    .iter()
+                    .find(|m| m.path.as_ref() == Some(&l.path))?;
+                self.needs_lora_review(model, base).then(|| {
+                    (
+                        l.path.clone(),
+                        g.model.clone(),
+                        format!(
+                            "{} ({})  +  {} ({})",
+                            model.name, model.family, base.name, base.family
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn retry_job(&mut self, id: u64, approve: bool) {
+        self.retry_review = None;
+        let Some(job) = self.s.jobs.iter().find(|j| {
+            j.id == id
+                && matches!(
+                    j.status,
+                    Status::Interrupted | Status::Cancelled | Status::Failed
+                )
+        }) else {
+            return;
+        };
+        if let Task::Generate(g, _) = &job.task
+            && !g.loras.is_empty()
+            && !self.cache_ready
+        {
+            self.error("Wait for the library to load before retrying a LoRA job.");
+            return;
+        }
+        let mismatch = self.retry_mismatches(job);
+        if !mismatch.is_empty() && !approve {
+            self.retry_review = Some(id);
+            return;
+        }
+        let task = job.task.clone();
+        let (group, dir) = (job.variation_group, job.model_directory.clone());
+        let len = self.s.jobs.len();
+        for (adapter, base, _) in mismatch {
+            self.lora_trials.insert(adapter, base);
+        }
+        self.enqueue(task);
+        if let Some(new) = self.s.jobs.get_mut(len) {
+            new.variation_group = group;
+            if dir.is_some() {
+                new.model_directory = dir;
+            }
+            self.mark_changed();
+        }
+    }
+
+    fn retry_dialog(&mut self, ctx: &Context) {
+        let Some(id) = self.retry_review else {
+            return;
+        };
+        let Some(job) = self.s.jobs.iter().find(|j| j.id == id) else {
+            self.retry_review = None;
+            return;
+        };
+        let pairs = self.retry_mismatches(job);
+        let mut approve = false;
+        let dialog=Modal::new(Id::new("review-saved-pair")).frame(card().fill(PANEL)).show(ctx,|ui|{
+            ui.set_width(350.);
+            title(ui,"Review saved LoRAs");
+            hint(ui,"This job uses different model families. Some LoRAs may fail to load or have no effect.");
+            ScrollArea::vertical().max_height(208.).show(ui,|ui|{
+                for (adapter,base,label) in &pairs {
+                    ui.label(label).on_hover_text(format!("{}\n{}",adapter.display(),base.display()));
+                }
+            });
+            ui.horizontal(|ui|{
+                if ui.button("Cancel").clicked(){ui.close();}
+                if ui.button("Try anyway").on_hover_text("Allow the saved pairings for this session. Your current canvas stays as it is.").clicked(){approve=true;}
+            });
+        });
+        if approve {
+            self.retry_job(id, true);
+        } else if dialog.should_close() {
+            self.retry_review = None;
+        }
+    }
+
     pub fn queue(&mut self, ctx: &Context) {
         let col = accent(self.s.view.theme);
         CentralPanel::default().frame(Frame::new().inner_margin(22)).show(ctx,|ui|{
             ui.heading("Queue");
             hint(ui,"One job runs at a time to limit memory pressure. An interrupted job waits for your approval to retry.");
             if self.s.jobs.is_empty(){hint(ui,"No jobs yet. Create an image or add a model to begin.");}
-            let mut retry=None;let mut open=None;let mut review=None;
+            let mut retry=None;let mut open=None;let mut review=None;let mut use_item=None;
+            let current=self.current_checkpoint().cloned();
+            let models=&self.models;
             ScrollArea::vertical().show(ui,|ui|{
                 for j in self.s.jobs.iter_mut().rev(){
                     card().show(ui,|ui|{
@@ -75,24 +200,33 @@ impl Studio {
                             ui.label(RichText::new(format!("{:?}",j.status)).color(if j.status==Status::Failed{Color32::LIGHT_RED}else{col}));
                             title(ui,&j.task.title());
                             if j.millis>0{hint(ui,format!("{:.2} s",j.millis as f64/1e3));}
-                            if matches!(j.status,Status::Interrupted|Status::Cancelled|Status::Failed)&&ui.button("Retry").clicked(){retry=Some(j.task.clone());}
+                            if matches!(j.status,Status::Interrupted|Status::Cancelled|Status::Failed)&&ui.button("Retry").clicked(){retry=Some(j.id);}
                             if j.status==Status::Waiting&&ui.button("Remove").clicked(){j.status=Status::Cancelled;
                                 if let Task::Generate(_,Some(parent))=j.task {review=Some(parent);}
                             }
                             if let Some(out)=&j.output{
+                                if j.status==Status::Done && matches!(&j.task,Task::Download(_)|Task::Train(_)|Task::Weight(_))
+                                    && let Some(m)=models.iter().find(|m|m.path.as_ref()==Some(out) && m.kind!=bop_not_slop::catalog::Kind::Other)
+                                    && !matches!(&j.task,Task::Download(expected) if !expected.sha256.eq_ignore_ascii_case(&m.sha256)) {
+                                    let conflict=m.kind==bop_not_slop::catalog::Kind::Lora && current.as_ref().is_some_and(|base|m.compatible(base)==Some(false));
+                                    if ui.button(if conflict {"Review in Create"}else{"Use in Create"}).on_hover_text(&m.name).clicked(){use_item=Some(m.clone());}
+                                }
                                 if ui.button("Show folder").clicked(){open=out.parent().map(|d|d.to_owned());}
                                 if matches!(j.task,Task::Generate(..))&&ui.button("View image").clicked(){self.s.viewing=Some(j.id);self.show_source=false;self.s.page=Page::Create;}
                             }
                         });
                         if !j.note.is_empty(){ui.label(&j.note);}
                         if let Some(active)=&self.active&&active.id==j.id{
+                            if matches!(j.task,Task::Generate(..)){hint(ui,render_phase(active));}
                             let (a,b)=active.progress;
                             ui.horizontal_wrapped(|ui|{
                                 if ui.button("Cancel").clicked(){active.cancel.store(true,Ordering::Relaxed);}
                                 if b>0{
                                     ui.add(ProgressBar::new((a as f32/b as f32).min(1.)).desired_width(260.).show_percentage().fill(col));
-                                    hint(ui,format!("{a} / {b}"));
-                                }else{hint(ui,"Preparing or waiting for the engine");}
+                                    if active.copying_base {
+                                        hint(ui,format!("Copying training base · {} / {}", bytes(a),bytes(b)));
+                                    }else{hint(ui,format!("{a} / {b}"));}
+                                }else if !matches!(j.task,Task::Generate(..)){hint(ui,"Preparing or waiting for the engine");}
                                 hint(ui,format!("{:.1} s",active.start.elapsed().as_secs_f32()));
                                 if let Some(eta) = active.remaining {
                                     let seconds = eta.as_secs().max(1);
@@ -109,9 +243,11 @@ impl Studio {
                 }
             });
             if let Some(parent)=review{self.check_samples(parent);}
-            if let Some(t)=retry{self.enqueue(t);}
+            if let Some(id)=retry{self.retry_job(id,false);}
+            if let Some(m)=use_item{self.use_model(&m);}
             if let Some(p)=open{self.open(p);}
         });
+        self.retry_dialog(ctx);
     }
     pub fn open(&self, p: PathBuf) {
         self.spawn(move || {
@@ -128,32 +264,53 @@ impl Studio {
     }
     pub fn submit(&mut self) {
         let mut g = self.s.gen_settings.clone();
+        if self.validate_render(&g).is_some()
+            && self.save_regions(&mut g, &self.boxes.clone()).is_some()
+        {
+            self.enqueue(Task::Generate(Box::new(g), self.s.parent));
+        }
+    }
+    fn validate_render(&mut self, g: &Generation) -> Option<()> {
         if self.s.workers.renderer.as_os_str().is_empty() && !self.installing(false) {
-            self.s.page = Page::Setup;
-            self.error("Install or locate a renderer first.");
-            return;
+            self.engine_options(false);
+            self.error("Install or locate an image engine first.");
+            return None;
+        }
+        if (g.model == self.s.gen_settings.model && self.missing(Slot::Model))
+            || self.missing(Slot::Renderer)
+        {
+            self.error("Reconnect the missing drive or locate the files in Create.");
+            return None;
         }
         if g.model.as_os_str().is_empty() {
-            self.error("Choose a base model, or use the SDXS download in Setup.");
-            return;
+            self.error("Add a file or folder under Base model, or open Discover.");
+            return None;
         }
         if let Err(e) = g.validate() {
             self.error(e.to_string());
-            return;
+            return None;
         }
         let base = self
             .models
             .iter()
             .find(|m| m.path.as_ref() == Some(&g.model));
-        if let Err(err) = g
-            .effects
-            .check_family(base.map_or("", |m| m.family.as_str()))
+        let family = base.map_or("", |m| m.family.as_str());
+        if g.character.is_some() && !self.reference_available(&g.model) {
+            self.error("This model does not have a verified reference profile.");
+            return None;
+        }
+        if g.character.is_some()
+            && let Some(reason) = character::unavailable(g, family)
         {
+            self.error(reason);
+            return None;
+        }
+        if let Err(err) = g.effects.check_family(family) {
             self.error(err.to_string());
-            return;
+            return None;
         }
         if let Some(base) = base {
-            if let Some((w, h)) = crate::presets::canvas_suggestion(&g, &base.family)
+            if let Some((w, h)) = crate::presets::canvas_suggestion(g, &base.family)
                 && self
                     .s
                     .workers
@@ -166,49 +323,57 @@ impl Studio {
                     })
             {
                 self.error(format!(
-                    "Use Fit · {w} × {h} under Canvas. This renderer needs 64 px increments."
+                    "Use Fit · {w} × {h} under Canvas. This image engine needs 64 px increments."
                 ));
-                return;
+                return None;
             }
             for l in &g.loras {
                 if self
                     .models
                     .iter()
                     .find(|m| m.path.as_ref() == Some(&l.path))
-                    .is_some_and(|m| m.compatible(base) == Some(false))
+                    .is_some_and(|m| self.needs_lora_review(m, base))
                 {
-                    self.error(format!(
-                        "{} needs a different base model.",
+                    self.ctx
+                        .data_mut(|d| d.insert_temp(Id::new("review-stack"), true));
+                    self.warn(format!(
+                        "{} uses a different base. Choose Try anyway in the LoRA stack to run this pairing.",
                         filename(&l.path)
                     ));
-                    return;
+                    return None;
                 }
             }
         }
-        if g.init.is_some() && !self.boxes.is_empty() {
+        Some(())
+    }
+    fn save_regions(&mut self, g: &mut Generation, regions: &[[f32; 4]]) -> Option<()> {
+        if g.init.is_some() && !regions.is_empty() {
             if g.effects.detail || g.effects.regional {
                 self.error("Clear manual masks before using auto detail or regional prompts.");
-                return;
+                return None;
             }
-            let file = self.root.join(format!("mask-{}.png", stamp()));
-            let buf = match bop_not_slop::region_mask::region_mask(g.width, g.height, &self.boxes) {
+            let file = self.root.join(format!(
+                "mask-{}.png",
+                stamp().max(self.s.jobs.last().map_or(1, |j| j.id.saturating_add(1)))
+            ));
+            let buf = match bop_not_slop::region_mask::region_mask(g.width, g.height, regions) {
                 Ok(buf) => buf,
                 Err(e) => {
                     self.error(e);
-                    return;
+                    return None;
                 }
             };
             let Some(img) = image::GrayImage::from_raw(g.width, g.height, buf) else {
                 self.error("Mask size mismatch");
-                return;
+                return None;
             };
             if let Err(e) = img.save(&file) {
                 self.error(format!("Could not save mask. {e}"));
-                return;
+                return None;
             }
             g.mask = Some(file);
         }
-        self.enqueue(Task::Generate(Box::new(g), self.s.parent));
+        Some(())
     }
     fn detect(&mut self) {
         if let (Some(det), Some(src)) = (self.s.detector.clone(), self.s.gen_settings.init.clone())
@@ -232,20 +397,30 @@ impl Studio {
     pub fn create(&mut self, ctx: &Context) {
         let col = accent(self.s.view.theme);
         let compact = ctx.screen_rect().width() < 1160.;
-        show_panel(
+        panel_frame(
             ctx,
             true,
             if compact { 284. } else { 340. },
             "compose",
             |ui| {
-                if ui
-                    .link("Open recipe")
-                    .on_hover_text("Open a BNO recipe or a PNG with BNO or Forge settings.")
-                    .clicked()
-                {
-                    self.pick(Pick::LoadRecipe);
-                }
-                if self
+                let needs_setup = self.missing(Slot::Renderer)
+                    || (self.s.workers.renderer.as_os_str().is_empty()
+                        && !self.installing(false)
+                        && !generation::engines().is_empty());
+                let footer = if needs_setup {
+                    0.
+                } else {
+                    37. + ui.spacing().item_spacing.y
+                };
+                panel_scroll(ui, "compose", footer, |ui| {
+                    if ui
+                        .link("Open recipe")
+                        .on_hover_text("Open a BNO recipe or a PNG with BNO or Forge settings.")
+                        .clicked()
+                    {
+                        self.pick(Pick::LoadRecipe);
+                    }
+                    if self
                     .embedded
                     .as_ref()
                     .is_some_and(|(path, _)| self.s.gen_settings.init.as_ref() == Some(path))
@@ -258,54 +433,48 @@ impl Studio {
                 {
                     self.handle(Msg::ImageRecipe(None, recipe));
                 }
-                let g = &mut self.s.gen_settings;
-                section(ui, "Base model");
-                ComboBox::from_id_salt("base")
-                    .icon(icons::combo_arrow)
-                    .width(ui.available_width())
-                    .selected_text(if g.model.as_os_str().is_empty() {
-                        "Choose a checkpoint".to_owned()
-                    } else {
-                        short(&filename(&g.model), 26)
-                    })
-                    .show_ui(ui, |ui| {
-                        for m in self
-                            .models
-                            .iter()
-                            .filter(|m| m.kind == Kind::Checkpoint && m.path.is_some())
-                        {
-                            let path = m.path.as_ref().unwrap();
-                            if ui
-                                .selectable_label(g.model == *path, short(&m.name, 28))
-                                .on_hover_text(path.display().to_string())
-                                .clicked()
-                            {
-                                crate::presets::choose_checkpoint(g, m, &self.models);
-                            }
+                    ui.horizontal(|ui| {
+                        self.readiness(ui);
+                        section(ui, "Base model");
+                    });
+                    self.base_picker(ui);
+                    let positive_id = ui.make_persistent_id("positive");
+                    ui.horizontal(|ui|{
+                        section(ui, "Prompt");
+                        if ui.small_button("Variations").on_hover_text("Select words in your prompt to replace, or vary seed or LoRA strength. Ctrl+Shift+G").clicked() || self.variation_requested {
+                            let selection=TextEdit::load_state(ctx,positive_id)
+                                .and_then(|s|s.cursor.char_range()).map(|r|r.as_sorted_char_range());
+                            self.start_variations(selection);
                         }
                     });
-                if g.model.as_os_str().is_empty() && ui.link("Browse models").clicked() {
-                    self.s.page = Page::Discover;
-                }
-                section(ui, "Prompt");
-                ui.add(
-                    TextEdit::multiline(&mut g.prompt)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(5)
-                        .margin(Margin::same(10))
-                        .hint_text("Describe the scene, light and details…"),
-                );
-                ui.add(
-                    TextEdit::multiline(&mut g.negative)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2)
-                        .margin(Margin::same(10))
-                        .hint_text("Negative prompt"),
-                );
-                section(ui, "LoRA stack");
-                let mut remove = None;
-                for (i, l) in g.loras.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
+                    let g = &mut self.s.gen_settings;
+                    models::prompt_field(
+                        ui,
+                        "positive",
+                        &mut g.prompt,
+                        4,
+                        8,
+                        "Describe the scene, light and details…",
+                    );
+                    models::prompt_field(
+                        ui,
+                        "negative",
+                        &mut g.negative,
+                        2,
+                        5,
+                        "Negative prompt · optional",
+                    );
+                    section(ui, "LoRA stack");
+                    if ui
+                        .ctx()
+                        .data_mut(|d| d.remove_temp::<bool>(Id::new("review-stack")))
+                        .unwrap_or(false)
+                    {
+                        ui.scroll_to_cursor(Some(Align::TOP));
+                    }
+                    let mut remove = None;
+                    for (i, l) in g.loras.iter_mut().enumerate() {
+                        ui.push_id(i, |ui| {
                         let m = self
                             .models
                             .iter()
@@ -319,6 +488,28 @@ impl Studio {
                                 22,
                             ));
                         });
+                        if let Some(adapter) = m
+                            && let Some(base) = self.models.iter().find(|model| model.path.as_ref() == Some(&g.model)) {
+                            let pair = format!("{} LoRA · {} base",adapter.family, base.family);
+                            match models::fit(adapter, Some(base)) {
+                                models::Fit::Match => (),
+                                models::Fit::Related => {
+                                    ui.small("May work · results can vary").on_hover_text(format!("{pair}. Strength and style may differ."));
+                                }
+                                models::Fit::Unclear => {
+                                    ui.small("Compatibility unknown").on_hover_text(format!("{pair}. The file does not identify a supported model type."));
+                                }
+                                models::Fit::Mismatch => {
+                                    ui.colored_label(Color32::from_rgb(255,196,107), pair);
+                                    let allowed = self.lora_trials.get(&l.path) == Some(&g.model);
+                                    if !allowed { hint(ui, "May fail to load or have no effect."); }
+                                    if ui.small_button(if allowed { "Undo trial" } else { "Try anyway" })
+                                        .on_hover_text("Applies to this pairing for this session, including Live Canvas.").clicked() {
+                                        if allowed {self.lora_trials.remove(&l.path);} else {self.lora_trials.insert(l.path.clone(),g.model.clone());}
+                                    }
+                                }
+                            }
+                        }
                         ui.add(Slider::new(&mut l.weight, -1.0..=2.0).step_by(0.05));
                         if let Some(m) = m
                             && !m.triggers.is_empty()
@@ -333,77 +524,113 @@ impl Studio {
                             g.prompt.push_str(&m.triggers.join(", "));
                         }
                     });
-                }
-                if let Some(i) = remove {
-                    g.loras.remove(i);
-                }
-                if Icon::Add.full(ui, "Choose LoRA").clicked() {
-                    self.browse_loras();
-                }
-                rule(ui);
-                let g = &mut self.s.gen_settings;
-                section(ui, "Canvas");
-                ui.horizontal_wrapped(|ui| {
-                    for n in [512, 768, 1024] {
-                        if pill(ui, &n.to_string(), g.width == n && g.height == n, col).clicked() {
-                            g.width = n;
-                            g.height = n;
-                        }
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        DragValue::new(&mut g.width)
-                            .speed(8)
-                            .range(64..=4096)
-                            .suffix(" px"),
-                    );
-                    ui.label("×");
-                    ui.add(
-                        DragValue::new(&mut g.height)
-                            .speed(8)
-                            .range(64..=4096)
-                            .suffix(" px"),
-                    );
-                });
-                let family = self
-                    .models
-                    .iter()
-                    .find(|m| m.path.as_ref() == Some(&g.model))
-                    .map_or("", |m| m.family.as_str());
-                if let Some((w,h))=crate::presets::canvas_suggestion(g,family)
+                    if let Some(i) = remove {
+                        self.lora_trials.remove(&g.loras.remove(i).path);
+                    }
+                    self.lora_picker(ui);
+                    self.character_picker(ui);
+                    rule(ui);
+                    let g = &mut self.s.gen_settings;
+                    section(ui, "Canvas");
+                    ui.horizontal_wrapped(|ui| {
+                        for n in [512, 768, 1024] {
+                            if pill(ui, &n.to_string(), g.width == n && g.height == n, col)
+                                .clicked()
+                            {
+                                g.width = n;
+                                g.height = n;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            DragValue::new(&mut g.width)
+                                .speed(8)
+                                .range(64..=4096)
+                                .suffix(" px"),
+                        );
+                        ui.label("×");
+                        ui.add(
+                            DragValue::new(&mut g.height)
+                                .speed(8)
+                                .range(64..=4096)
+                                .suffix(" px"),
+                        );
+                    });
+                    let family = self
+                        .models
+                        .iter()
+                        .find(|m| m.path.as_ref() == Some(&g.model))
+                        .map_or("", |m| m.family.as_str());
+                    if let Some((w,h))=crate::presets::canvas_suggestion(g,family)
                     && full(ui,&format!("Fit · {w} × {h}"))
                         .on_hover_text("Align each side to 64 px for this model. The original image stays unchanged.")
                         .clicked() {
                     (g.width,g.height)=(w,h);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Seed");
+                    ui.horizontal_wrapped(|ui| {
+                    ui.label("Seed").on_hover_text("The starting pattern. Keep this number to compare small changes to your prompt.");
                     ui.add(DragValue::new(&mut g.seed).speed(1));
-                    if ui.button("Shuffle").clicked() {
+                    if ui.button("Shuffle").on_hover_text("Pick a new seed for a different variation. Generate when ready.").clicked() {
                         g.seed = (stamp() as u32).wrapping_mul(2654435761);
                     }
                 });
-                if primary(
-                    ui,
-                    if g.init.is_some() {
-                        "Refine image"
-                    } else {
-                        "Generate"
-                    },
-                    col,
-                )
-                .clicked()
-                {
-                    self.submit();
-                }
-                if let Some(a) = &self.active {
-                    let (x, y) = a.progress;
-                    if y > 0 {
-                        ui.add(ProgressBar::new(x as f32 / y as f32).show_percentage());
+                    if self.missing(Slot::Renderer) {
+                        ui.colored_label(Color32::LIGHT_RED, "Image engine unavailable");
+                        if full(ui, "Locate engine").clicked() {
+                            self.pick(Pick::Renderer);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.link("Check again").clicked() {
+                                self.recheck(Slot::Renderer);
+                            }
+                            if ui.link("Install an engine").clicked() {
+                                self.engine_options(false);
+                            }
+                        });
+                    } else if needs_setup {
+                        if primary(ui, "Prepare image engine", col)
+                        .on_hover_text("Download the image engine for this computer. Your models stay in place.").clicked() {
+                        self.enqueue(Task::AutoRenderer);
                     }
-                    if ui.link("Working    /    Open queue").clicked() {
-                        self.s.page = Page::Queue;
+                        if ui.link("Choose another engine").clicked() {
+                            self.engine_options(false);
+                        }
+                    }
+                    if let Some(a) = &self.active {
+                        let (x, y) = a.progress;
+                        if self
+                            .s
+                            .jobs
+                            .iter()
+                            .any(|j| j.id == a.id && matches!(j.task, Task::Generate(..)))
+                        {
+                            hint(ui, render_phase(a));
+                            if let Some(eta) = a.remaining {
+                                ui.small(format!("~{} s left in this pass", eta.as_secs().max(1)));
+                            }
+                            if ui.small_button("Cancel image").clicked() {
+                                a.cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        if y > 0 {
+                            ui.add(ProgressBar::new(x as f32 / y as f32).show_percentage());
+                        }
+                        if ui.link("Working    /    Open queue").clicked() {
+                            self.s.page = Page::Queue;
+                        }
+                    }
+                });
+                if !needs_setup {
+                    let refine = self.s.gen_settings.init.is_some();
+                    if primary(ui, if refine { "Refine image" } else { "Generate" }, col)
+                        .on_hover_text(
+                            "Ctrl+Enter · Add this image to Queue. You can keep working while it renders.",
+                        )
+                        .clicked()
+                    {
+                        self.submit();
                     }
                 }
             },
@@ -453,29 +680,39 @@ impl Studio {
                         }
                     }
                 });
-                ui.add(Slider::new(&mut g.steps, 1..=100).text("Steps"));
-                ui.add(Slider::new(&mut g.cfg, 0.0..=20.).text("CFG").step_by(0.1));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("SDXL").clicked() {
-                        g.width = 1024;
-                        g.height = 1024;
-                        g.steps = 24;
-                        g.cfg = 6.;
-                        g.sampler = "auto".into();
-                        g.scheduler = "auto".into();
-                    }
-                    if ui
-                        .button("SDXS")
-                        .on_hover_text("One step, only for SDXS weights")
-                        .clicked()
-                    {
-                        draft(g);
-                    }
-                });
-                hint(ui, "Sampler");
-                combo(ui, "sampler", &mut g.sampler, generation::SAMPLERS);
-                hint(ui, "Scheduler");
-                combo(ui, "schedule", &mut g.scheduler, generation::SCHEDULERS);
+                if ui
+                    .toggle_value(&mut self.s.advanced_sampling, "Advanced sampling")
+                    .on_hover_text("Steps, guidance, sampler and scheduler")
+                    .changed()
+                {
+                    self.ctx.request_repaint();
+                }
+                if self.s.advanced_sampling {
+                    ui.add(Slider::new(&mut g.steps, 1..=100).text("Steps"))
+                        .on_hover_text("More steps take longer and may improve detail.");
+                    ui.add(Slider::new(&mut g.cfg, 0.0..=20.).text("CFG").step_by(0.1));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("SDXL").clicked() {
+                            g.width = 1024;
+                            g.height = 1024;
+                            g.steps = 24;
+                            g.cfg = 6.;
+                            g.sampler = "auto".into();
+                            g.scheduler = "auto".into();
+                        }
+                        if ui
+                            .button("SDXS")
+                            .on_hover_text("One step, only for SDXS weights")
+                            .clicked()
+                        {
+                            draft(g);
+                        }
+                    });
+                    hint(ui, "Sampler");
+                    combo(ui, "sampler", &mut g.sampler, generation::SAMPLERS);
+                    hint(ui, "Scheduler");
+                    combo(ui, "schedule", &mut g.scheduler, generation::SCHEDULERS);
+                }
                 rule(ui);
                 section(ui, "Refine");
                 let before = g.init.clone();
@@ -579,6 +816,25 @@ impl Studio {
                 if self.live_canvas(ui) {
                     return;
                 }
+                if !self.show_source
+                    && let Some(id) = self.s.viewing
+                    && let Some(job) = self.s.jobs.iter().rev().find(|j| j.id == id)
+                    && let Task::Generate(saved, _) = &job.task
+                    && (**saved != self.s.gen_settings || !self.boxes.is_empty())
+                {
+                    let saved = saved.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Changes pending").color(col))
+                            .on_hover_text("The image shown was made with different settings.");
+                        if ui.small_button("Restore image settings").clicked() {
+                            self.s.snapshot = Some(self.s.gen_settings.clone());
+                            self.s.gen_settings = *saved;
+                            self.s.parent = Some(id);
+                            self.boxes.clear();
+                            self.mark_changed();
+                        }
+                    });
+                }
                 let path = if self.show_source {
                     self.s.gen_settings.init.clone()
                 } else {
@@ -669,10 +925,12 @@ impl Studio {
                         "Job in progress"
                     } else if self.s.workers.renderer.as_os_str().is_empty() {
                         if self.installing(false) {
-                            "Preparing the renderer…"
+                            "Preparing the image engine…"
                         } else {
-                            "Choose a renderer in Setup"
+                            "Prepare an image engine to begin"
                         }
+                    } else if self.s.gen_settings.model.as_os_str().is_empty() {
+                        "Add a base model to begin"
                     } else {
                         "Describe an image to begin"
                     };
@@ -703,19 +961,138 @@ impl Studio {
                 (j.status == Status::Done && matches!(j.task, Task::Generate(..))).then_some(i)
             })
             .collect();
-        show_panel(ctx, true, 292., "runs", |ui| {
-            section(ui, "Saved images");
-            if ids.is_empty() {
-                hint(ui, "Completed images and their recipes will appear here.");
+        if let Some(id) = self.history_selection
+            && let Some(n) = ids.iter().position(|&i| self.s.jobs[i].id == id)
+        {
+            self.history = n;
+        }
+        let filtered: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| {
+                !self.starred_only || self.s.starred_images.contains(&self.s.jobs[i].id)
+            })
+            .collect();
+        if self.starred_only && !filtered.iter().any(|(n, _)| *n == self.history) {
+            self.history = filtered.first().map_or(usize::MAX, |(n, _)| *n);
+        }
+        if !self.starred_only && self.history >= ids.len() {
+            self.history = 0;
+        }
+        panel_frame(ctx, true, 292., "runs", |ui| {
+            ui.horizontal(|ui| {
+                section(ui, "Saved images");
+                ui.toggle_value(&mut self.starred_only, "Favorites");
+            });
+            if filtered.is_empty() {
+                hint(
+                    ui,
+                    if self.starred_only {
+                        "No favorites yet."
+                    } else {
+                        "Your completed images will appear here."
+                    },
+                );
             }
-            for (n, &i) in ids.iter().enumerate() {
-                let j = &self.s.jobs[i];
-                let label = format!("{}   ·   {}", ids.len() - n, short(&j.task.title(), 34));
-                if ui.selectable_label(self.history == n, label).clicked() {
-                    self.history = n;
-                }
-            }
+            ScrollArea::vertical().id_salt("thumbs").show_rows(
+                ui,
+                72.,
+                filtered.len(),
+                |ui, rows| {
+                    for row in rows {
+                        let (n, &i) = filtered[row];
+                        let j = &self.s.jobs[i];
+                        let Task::Generate(g, _) = &j.task else {
+                            continue;
+                        };
+                        let (id, path) = (j.id, j.output.clone());
+                        let (rect, r) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::click());
+                        let selected = n == self.history;
+                        let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+                        paint.rect_filled(
+                            rect,
+                            8,
+                            if selected {
+                                c.gamma_multiply(0.17)
+                            } else if r.hovered() {
+                                LINE
+                            } else {
+                                PANEL
+                            },
+                        );
+                        let label = if let Some(group) = j.variation_group {
+                            let first = ids
+                                .iter()
+                                .position(|&i| self.s.jobs[i].id == group)
+                                .map_or(ids.len() - n, |i| ids.len() - i);
+                            format!("Set {first}  ·  {}", ids.len() - n)
+                        } else {
+                            format!("Image {}", ids.len() - n)
+                        };
+                        let left = rect.left_top() + vec2(77., 16.);
+                        paint.text(
+                            left,
+                            Align2::LEFT_CENTER,
+                            label,
+                            strong(13.),
+                            if selected { c } else { TEXT },
+                        );
+                        if self.s.starred_images.contains(&id) {
+                            Icon::Favorite.paint(
+                                &paint,
+                                rect.right_top() + vec2(-16., 16.),
+                                14.,
+                                c,
+                            );
+                        }
+                        paint.text(
+                            left + vec2(0., 21.),
+                            Align2::LEFT_CENTER,
+                            short(&g.prompt, 22),
+                            FontId::proportional(12.),
+                            TEXT,
+                        );
+                        paint.text(
+                            left + vec2(0., 39.),
+                            Align2::LEFT_CENTER,
+                            format!("{} × {}   ·   {}", g.width, g.height, g.seed),
+                            FontId::proportional(11.),
+                            MUTED,
+                        );
+                        if r.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{}\n{} · {} steps · CFG {} · {} LoRAs",
+                                g.prompt,
+                                filename(&g.model),
+                                g.steps,
+                                g.cfg,
+                                g.loras.len()
+                            ))
+                            .clicked()
+                        {
+                            self.history = n;
+                        }
+                        if let Some(path) = path
+                            && let Some(t) = self.texture(Some(&path), None, 128)
+                        {
+                            let sz = t.size_vec2();
+                            let dest = Rect::from_center_size(
+                                rect.left_center() + vec2(36., 0.),
+                                sz * (62. / sz.max_elem()),
+                            );
+                            paint.image(
+                                t.id(),
+                                dest,
+                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                },
+            );
         });
+        self.history_selection = ids.get(self.history).map(|&i| self.s.jobs[i].id);
         let Some(&index) = ids.get(self.history) else {
             CentralPanel::default().show(ctx, |ui| {
                 ui.add_space(32.);
@@ -730,6 +1107,14 @@ impl Studio {
         let Task::Generate(g, parent) = job.task else {
             return;
         };
+        let image_number = |id| {
+            ids.iter()
+                .position(|&i| self.s.jobs[i].id == id)
+                .map(|n| ids.len() - n)
+        };
+        let source_number = parent.and_then(image_number);
+        let pinned = self.s.compare.and_then(image_number);
+        let current_number = ids.len() - self.history;
         let before_id = Id::new(("before-detail", job.id));
         let mut show_before = ctx.data(|d| d.get_temp::<bool>(before_id).unwrap_or(false));
         let original = job
@@ -737,7 +1122,16 @@ impl Studio {
             .as_ref()
             .map(|p| p.with_extension("original.png"));
         show_panel(ctx, false, 292., "recipe", |ui| {
-            section(ui, "Recipe");
+            ui.horizontal(|ui| {
+                section(ui, "Recipe");
+                let starred = self.s.starred_images.contains(&job.id);
+                if Icon::Favorite.pill(ui, "Favorite", starred, c).clicked() {
+                    if !self.s.starred_images.remove(&job.id) {
+                        self.s.starred_images.insert(job.id);
+                    }
+                    self.mark_changed();
+                }
+            });
             title(ui, &filename(&g.model));
             ui.label(&g.prompt);
             row(ui, "Canvas", &format!("{} × {}", g.width, g.height));
@@ -770,18 +1164,33 @@ impl Studio {
                 );
             }
             row(ui, "Seed", &g.seed.to_string());
+            if let Some(c) = &g.character
+                && self.reference_available(&g.model)
+            {
+                row(ui, "Character", &filename(&c.profile));
+            }
             row(ui, "Steps", &g.steps.to_string());
             row(ui, "CFG", &g.cfg.to_string());
             row(ui, "Sampler", &g.sampler);
             row(ui, "Time", &format!("{:.2} s", job.millis as f64 / 1000.));
-            if let Some(id) = parent {
-                row(ui, "Parent", &id.to_string());
+            if let Some(n) = source_number
+                && ui
+                    .link(format!("From image {n}"))
+                    .on_hover_text("View the image you started from")
+                    .clicked()
+            {
+                self.history = ids.len() - n;
+                self.history_selection = parent;
+                self.starred_only = false;
             }
             for l in &g.loras {
                 row(ui, &short(&filename(&l.path), 16), &l.weight.to_string());
             }
             rule(ui);
-            if primary(ui, "Open as new branch", c).clicked() {
+            if primary(ui, "Open as new branch", c)
+                .on_hover_text("Copy these settings to Create. The saved image stays in History.")
+                .clicked()
+            {
                 self.s.snapshot = Some(self.s.gen_settings.clone());
                 self.s.gen_settings = (*g).clone();
                 self.boxes.clear();
@@ -801,6 +1210,7 @@ impl Studio {
                 let t = &mut self.s.gen_settings;
                 t.model = g.model.clone();
                 t.loras = g.loras.clone();
+                t.character.clone_from(&g.character);
                 t.vae = g.vae.clone();
                 t.clip_l = g.clip_l.clone();
                 t.clip_g = g.clip_g.clone();
@@ -846,6 +1256,11 @@ impl Studio {
             }
             if let Some(path) = &job.output {
                 self.export_menu(ui, path, true);
+                if let Some(dir) = path.parent()
+                    && full(ui, "Show folder").clicked()
+                {
+                    self.open(dir.to_owned());
+                }
             }
             if let Some(path) = &job.output
                 && full(ui,"PNG with settings").on_hover_text("Includes prompts and model filenames in the image. Use Export image to keep settings private.").clicked()
@@ -866,9 +1281,76 @@ impl Studio {
                 {
                     paths.push(other);
                 }
+                if paths.len() == 2 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.s.wipe_compare, false, "Side by side");
+                        ui.selectable_value(&mut self.s.wipe_compare, true, "Slider");
+                        if self.s.wipe_compare {
+                            hint(
+                                ui,
+                                if show_before {
+                                    "Original  /  Result"
+                                } else {
+                                    "Selected  /  Pinned"
+                                },
+                            );
+                        }
+                    });
+                    if self.s.wipe_compare {
+                        let left = self.texture(Some(&paths[0]), None, 1600);
+                        let right = self.texture(Some(&paths[1]), None, 1600);
+                        if let (Some(a), Some(b)) = (left, right) {
+                            let (area, response) = ui
+                                .allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                            let response = response.on_hover_cursor(CursorIcon::ResizeHorizontal);
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                self.compare_at =
+                                    ((pos.x - area.left()) / area.width().max(1.)).clamp(0., 1.);
+                            }
+                            let x = area.left() + area.width() * self.compare_at;
+                            for (texture, clip) in [
+                                (&a, Rect::from_min_max(area.min, pos2(x, area.bottom()))),
+                                (&b, Rect::from_min_max(pos2(x, area.top()), area.max)),
+                            ] {
+                                let size = texture.size_vec2();
+                                let dest = Rect::from_center_size(
+                                    area.center(),
+                                    size * (area.size() / size).min_elem(),
+                                );
+                                ui.painter().with_clip_rect(clip).image(
+                                    texture.id(),
+                                    dest,
+                                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            ui.painter().vline(x, area.y_range(), Stroke::new(2., c));
+                            ui.painter().circle_filled(pos2(x, area.center().y), 6., c);
+                        }
+                        return;
+                    }
+                }
                 ui.columns(paths.len().max(1), |cols| {
                     for (i, path) in paths.iter().enumerate() {
                         let ui = &mut cols[i];
+                        if paths.len() == 2 {
+                            let caption = match (show_before, i) {
+                                (true, 0) => "Original".to_owned(),
+                                (false, 1) => pinned.map_or_else(
+                                    || "Comparison".to_owned(),
+                                    |n| format!("Comparing  ·  {n}"),
+                                ),
+                                _ => format!("Selected  ·  {current_number}"),
+                            };
+                            ui.colored_label(
+                                if i == usize::from(show_before) {
+                                    c
+                                } else {
+                                    MUTED
+                                },
+                                caption,
+                            );
+                        }
                         if let Some(t) = self.texture(Some(path), None, 1600) {
                             picture(ui, &t, ui.available_size());
                         }
@@ -883,6 +1365,208 @@ mod tests {
     use super::*;
     use std::{collections::HashMap, path::Path, time::Instant};
 
+    fn panel(
+        ctx: &Context,
+        click: Option<Pos2>,
+        mut draw: impl FnMut(&mut Ui),
+    ) -> HashMap<String, Pos2> {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 480.))),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(eframe::egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(eframe::egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| draw(ui));
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>()
+    }
+
+    #[test]
+    fn retry_reviews_the_original_mismatch_without_changing_create() -> anyhow::Result<()> {
+        use bop_not_slop::{
+            catalog::{Kind, Model},
+            generation::Lora,
+        };
+        let tmp = tempfile::tempdir()?;
+        let mut app = Studio::new(&Context::default(), tmp.path().into(), Instant::now())?;
+        for (name, family, kind) in [
+            ("original", "SDXL", Kind::Checkpoint),
+            ("ink", "SD 1.5", Kind::Lora),
+        ] {
+            let mut m = Model::default();
+            m.kind = kind;
+            m.name = name.into();
+            m.family = family.into();
+            m.path = Some(name.into());
+            app.merge(vec![m]);
+        }
+        let g = Generation {
+            model: "original".into(),
+            loras: vec![Lora {
+                path: "ink".into(),
+                weight: 0.4,
+            }],
+            ..Default::default()
+        };
+        let mut j = Job::new(Task::Generate(Box::new(g), None), &[]);
+        let id = j.id;
+        j.status = Status::Interrupted;
+        app.s.jobs.push(j);
+        app.cache_ready = true;
+        app.s.gen_settings.model = "different".into();
+        app.retry_job(id, false);
+        assert_eq!(app.retry_review, Some(id));
+        assert_eq!(app.s.jobs.len(), 1);
+        app.retry_job(id, true);
+        assert_eq!(app.s.jobs.len(), 2);
+        assert_eq!(app.s.gen_settings.model, Path::new("different"));
+        assert_eq!(app.lora_trials[Path::new("ink")], Path::new("original"));
+        app.retry_job(id, false);
+        assert_eq!(app.s.jobs.len(), 3);
+        app.lora_trials.clear();
+        app.retry_job(id, false);
+        assert_eq!(app.s.jobs.len(), 3);
+        assert_eq!(app.retry_review, Some(id));
+        Ok(())
+    }
+
+    #[test]
+    fn character_reference_is_opt_in_and_can_be_cleared() -> anyhow::Result<()> {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir()?;
+        let mut app = Studio::new(&ctx, dir.path().into(), Instant::now())?;
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let model = dir.path().join("animagine-xl-4.0-opt.safetensors");
+        let profile = dir.path().join("fox.bno-character");
+        let adapter = dir.path().join("ip-adapter_sdxl_vit-h.safetensors");
+        app.s.gen_settings.model = model.clone();
+        let disabled = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(!disabled.contains_key("Character reference"));
+        app.selected(Pick::CharacterProfile(model.clone()), profile.clone());
+        assert!(app.s.gen_settings.character.is_none());
+        std::fs::write(&model, b"abc")?;
+        app.files.fixture(
+            &model,
+            &[(
+                3,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )],
+        );
+        let closed = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(!closed.contains_key("Choose profile"));
+        panel(&ctx, Some(closed["Character reference"]), |ui| {
+            app.character_picker(ui)
+        });
+        let opened = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(opened.contains_key("Choose profile"));
+        assert!(!opened.contains_key("Choose adapter"));
+        assert!(app.s.gen_settings.character.is_none());
+
+        // Exercise the same asynchronous replies as the native file dialogs.
+        app.selected(Pick::CharacterProfile(model.clone()), profile.clone());
+        let pending = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(pending.contains_key("Choose adapter"));
+        assert!(pending.contains_key("Apache 2.0"));
+        let name = generation::character_weight().name;
+        let mut job = Job::new(Task::Weight(name.clone()), &app.s.jobs);
+        job.status = Status::Running;
+        app.s.jobs.push(job);
+        let queued = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(queued.contains_key("In queue"));
+        let done = app.s.jobs.last_mut().unwrap();
+        done.status = Status::Done;
+        done.output = Some(dir.path().join("verified.safetensors"));
+        let installed = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(
+            app.s
+                .gen_settings
+                .character
+                .as_ref()
+                .unwrap()
+                .adapter
+                .as_os_str()
+                .is_empty()
+        );
+        panel(&ctx, Some(installed[&format!("Use {name}")]), |ui| {
+            app.character_picker(ui)
+        });
+        assert_eq!(
+            app.s.gen_settings.character.as_ref().unwrap().adapter,
+            dir.path().join("verified.safetensors")
+        );
+        app.selected(Pick::CharacterAdapter(profile.clone()), adapter.clone());
+        let c = app.s.gen_settings.character.as_ref().unwrap();
+        assert_eq!(
+            (&c.profile, &c.adapter, c.strength),
+            (&profile, &adapter, 0.65)
+        );
+        let ready = panel(&ctx, None, |ui| app.character_picker(ui));
+        assert!(ready.contains_key("Strength"));
+        panel(&ctx, Some(ready["Clear reference"]), |ui| {
+            app.character_picker(ui)
+        });
+        assert!(app.s.gen_settings.character.is_none());
+        app.selected(Pick::CharacterAdapter(profile.clone()), adapter);
+        assert!(app.s.gen_settings.character.is_none());
+
+        let mut base = bop_not_slop::catalog::Model::default();
+        base.kind = bop_not_slop::catalog::Kind::Checkpoint;
+        base.path = Some(model.clone());
+        app.selected(Pick::CharacterProfile(model.clone()), profile.clone());
+        app.use_model(&base);
+        assert!(app.s.gen_settings.character.is_some());
+        base.path = Some(dir.path().join("new.safetensors"));
+        app.use_model(&base);
+        app.selected(Pick::CharacterProfile(model), profile);
+        assert!(app.s.gen_settings.character.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn character_reference_requires_a_standard_sdxl_checkpoint() {
+        let mut g = Generation {
+            model: "local.safetensors".into(),
+            ..Default::default()
+        };
+        for family in ["SDXL 1.0", "Pony", "Illustrious", "Animagine XL"] {
+            assert!(character::unavailable(&g, family).is_none());
+        }
+        for family in ["NoobAI", "SD 1.5", "Flux.1 D", "Unknown"] {
+            assert!(character::unavailable(&g, family).is_some());
+        }
+        for file in [
+            "local.gguf",
+            "NoobAI-XL-vpred.safetensors",
+            "refiner.safetensors",
+        ] {
+            g.model = file.into();
+            assert!(character::unavailable(&g, "SDXL").is_some());
+        }
+        g.model = "animagine-xl-4.0-opt.safetensors".into();
+        assert!(character::unavailable(&g, "Unknown").is_none());
+        g.effects.hires = true;
+        assert!(character::unavailable(&g, "SDXL").is_some());
+        g.effects.hires = false;
+        g.split_model = true;
+        assert!(character::unavailable(&g, "SDXL").is_some());
+    }
+
     #[test]
     fn export_menu_opens_for_create_and_history() -> anyhow::Result<()> {
         for wide in [false, true] {
@@ -890,36 +1574,10 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let mut studio = Studio::new(&ctx, dir.path().into(), Instant::now())?;
             ctx.style_mut(|s| s.animation_time = 0.);
-            let mut frame = |click: Option<Pos2>| {
-                let mut input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 480.))),
-                    ..Default::default()
-                };
-                if let Some(pos) = click {
-                    input.events.push(eframe::egui::Event::PointerMoved(pos));
-                    for pressed in [true, false] {
-                        input.events.push(eframe::egui::Event::PointerButton {
-                            pos,
-                            button: PointerButton::Primary,
-                            pressed,
-                            modifiers: Modifiers::NONE,
-                        });
-                    }
-                }
-                let out = ctx.run(input, |ctx| {
-                    CentralPanel::default().show(ctx, |ui| {
-                        studio.export_menu(ui, Path::new("sample.png"), wide)
-                    });
-                });
-                out.shapes
-                    .into_iter()
-                    .filter_map(|shape| match shape.shape {
-                        Shape::Text(t) => {
-                            Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
-                        }
-                        _ => None,
-                    })
-                    .collect::<HashMap<_, _>>()
+            let mut frame = |click| {
+                panel(&ctx, click, |ui| {
+                    studio.export_menu(ui, Path::new("sample.png"), wide)
+                })
             };
             let labels = frame(None);
             assert!(!labels.contains_key("JPEG"));

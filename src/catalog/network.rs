@@ -251,10 +251,36 @@ pub fn popular(source: &str, family: &str, kind: Kind, token: Option<&str>) -> R
     if tensor::supports(source) {
         return tensor::feed(source, "", family, kind);
     }
+    Ok(representatives(popular_versions(
+        source, family, kind, token,
+    )?))
+}
+
+/// Preserve all matching versions for the in-app version switcher.
+pub fn popular_versions(
+    source: &str,
+    family: &str,
+    kind: Kind,
+    token: Option<&str>,
+) -> Result<Vec<Model>> {
+    if tensor::supports(source) {
+        return tensor::feed(source, "", family, kind);
+    }
     civitai(source, "", family, kind, token, true, ("", ""))
 }
 
-/// Explicit searches only. A platform can accept one tag at a time.
+/// Goal-specific candidates in the same monthly order as Discover.
+pub fn monthly(
+    source: &str,
+    tag: &str,
+    family: &str,
+    kind: Kind,
+    token: Option<&str>,
+) -> Result<Vec<Model>> {
+    civitai(source, "", family, kind, token, true, ("", tag))
+}
+
+/// Committed searches only. A platform can accept one tag at a time.
 /// BNO checks all inclusion and exclusion conditions on each returned card.
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 pub struct Refinements {
@@ -321,12 +347,7 @@ fn civitai(
     let body = read_limited(response, 16 * 1024 * 1024)?;
     let value: Value =
         serde_json::from_slice(&body).context("Expected model metadata. Check provider access.")?;
-    let models = parse(source, &value, family)?;
-    if popular {
-        Ok(representatives(models))
-    } else {
-        Ok(models)
-    }
+    parse(source, &value, family)
 }
 
 pub(super) fn catalog_url(

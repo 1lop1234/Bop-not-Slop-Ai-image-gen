@@ -36,6 +36,8 @@ pub struct Recipe {
     base: Weight,
     adapters: Vec<(Weight, f32)>,
     needs_source: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_character: bool,
     needs_components: bool,
 }
 impl Weight {
@@ -102,6 +104,7 @@ impl Recipe {
                 .map(|l| Ok((Weight::describe(&l.path, models)?, l.weight)))
                 .collect::<Result<_>>()?,
             needs_source: g.init.is_some(),
+            needs_character: g.character.is_some(),
             needs_components: g.effects.enhanced()
                 || g.split_model
                 || g.vae.is_some()
@@ -151,6 +154,11 @@ impl Recipe {
         if self.needs_source {
             note.push_str(" Reattach your source and mask.");
         }
+        if self.needs_character {
+            note.push_str(
+                " The original reference requires a supported BNO model and was skipped.",
+            );
+        }
         if self.needs_components {
             note.push_str(" Review separate encoders, VAE and refinement settings.");
         }
@@ -163,6 +171,34 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_shared_recipe_never_exposes_the_character_or_its_paths() -> Result<()> {
+        let mut model = Model::default();
+        model.kind = Kind::Checkpoint;
+        model.path = Some("private/models/base.safetensors".into());
+        let g = Generation {
+            model: model.path.clone().unwrap(),
+            prompt: "on a train".into(),
+            character: Some(generation::Character {
+                profile: "private/Neri.bno-character".into(),
+                adapter: "private/ip-adapter.safetensors".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let models = [model];
+        let recipe = Recipe::from_run(&g, &models)?;
+        let text = serde_json::to_string(&recipe)?;
+        for secret in ["private", "Neri", "ip-adapter"] {
+            assert!(!text.contains(secret));
+        }
+        let restored: Recipe = serde_json::from_str(&text)?;
+        let (decoded, note) = restored.resolve(&models)?;
+        assert!(decoded.character.is_none());
+        assert!(note.contains("requires a supported BNO model"));
+        Ok(())
+    }
+
     #[test]
     fn no_paths_no_implicit_downloads() -> Result<()> {
         let mut m = Model::default();

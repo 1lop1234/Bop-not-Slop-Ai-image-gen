@@ -1,5 +1,7 @@
 //! Rust adapter for stable-diffusion.cpp. Every run owns a private working
 //! directory and is committed only after the output has been decoded.
+mod character;
+pub use character::Character;
 mod detection;
 mod effects;
 mod installer;
@@ -18,8 +20,8 @@ use std::{
 use tempfile::{TempDir, TempPath};
 
 pub use installer::{
-    Engine, Starter, canny_weight, engines, esrgan_weight, install_engine, install_weight,
-    lcm_weight, lcm_weights, starter_weights,
+    Engine, Starter, canny_weight, character_weight, engines, esrgan_weight, install_engine,
+    install_weight, lcm_weight, lcm_weights, starter_weights,
 };
 pub const RELEASE: &str = "master-1352-400a530";
 pub const SAMPLERS: &[&str] = &[
@@ -85,6 +87,8 @@ pub struct Generation {
     pub sampler: String,
     pub scheduler: String,
     pub loras: Vec<Lora>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character: Option<Character>,
     pub init: Option<PathBuf>,
     pub mask: Option<PathBuf>,
     pub strength: f32,
@@ -116,6 +120,7 @@ impl Default for Generation {
             sampler: "auto".into(),
             scheduler: "auto".into(),
             loras: vec![],
+            character: None,
             init: None,
             mask: None,
             strength: 0.5,
@@ -246,6 +251,7 @@ impl Generation {
         self.t5xxl = None;
         self.llm = None;
         self.loras.clear();
+        self.character = None;
         self.effects = Effects::default();
     }
 
@@ -253,6 +259,9 @@ impl Generation {
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.prompt.trim().is_empty(), "Describe the image first");
         self.effects.validate(self)?;
+        if let Some(character) = &self.character {
+            character.validate(self)?;
+        }
         for text in [&self.prompt, &self.negative, &self.effects.detail_prompt]
             .into_iter()
             .chain(self.effects.regions.iter().map(|r| &r.prompt))
@@ -334,6 +343,9 @@ impl Generation {
         let work = tempfile::Builder::new()
             .prefix(".render-")
             .tempdir_in(folder)?;
+        if let Some(character) = &self.character {
+            return character.prepare(self, executable, work, output);
+        }
         let mut command = Command::new(std::path::absolute(executable)?);
         command
             .current_dir(work.path())

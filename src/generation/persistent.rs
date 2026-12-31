@@ -119,7 +119,8 @@ struct Key {
 impl Key {
     fn new(g: &Generation, exe: &Path, engines: &Path) -> Result<Self> {
         ensure!(
-            !g.effects.hires
+            g.character.is_none()
+                && !g.effects.hires
                 && !g.effects.control
                 && g.init.is_none()
                 && g.mask.is_none()

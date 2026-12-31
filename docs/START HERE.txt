@@ -1,22 +1,25 @@
-BOP NOT SLOP    /    0.2.0
+BOP NOT SLOP    /    Version 0.3.0
 
-Download BopNotSlop.exe and open it. The studio installs the renderer
-and trainer automatically. The Windows build is an unsigned preview.
-Watch progress in Queue. Select Retry if a download was interrupted.
+Open BopNotSlop.exe. BNO prepares the image engine in the background.
+Watch progress or cancel in Queue. Choose another engine in Setup.
+The Windows preview is unsigned.
 
-The studio checks GitHub daily and tells you when a newer stable
-version is available. You control when to replace the app. Manage
-update checks in Setup.
+BNO checks for updates daily. You choose when to install and restart.
+If you use 0.2.0 or earlier, close BNO and replace the app once.
 
 For a first image
 
-1. Wait for the renderer to finish installing. If you prefer CUDA,
-   choose it in Setup on a compatible NVIDIA computer.
-2. If you have models, open Library and add an existing folder. Otherwise
-   review the starter SDXS terms in Setup and choose Download.
-3. Open Create and select the base model. For SDXS use 512 pixels,
-   one step and CFG 1. Write a prompt and choose Generate.
-4. Open History to compare results or export a PNG.
+1. On Welcome, choose Set up for me and pick Anime, Photos or Illustration.
+   Review the files, terms, size and location. Download & set up adds the
+   model and optional LoRA to Create. You can cancel downloads in Queue.
+2. Already have models? Use Choose folder or Add selected on Welcome.
+   BNO indexes your files in place. Skip anytime and reopen from Setup.
+   For a small draft model, choose Try the starter model and review SDXS.
+3. Open Create, describe a scene and choose Generate. For SDXS use
+   512 pixels, one step and CFG 1.
+4. Select words in your prompt and open Variations. Type one replacement
+   per line, check the preview, then generate. History keeps the original.
+   Select a favorite or compare two images with the slider.
 
 For a LoRA
 
@@ -26,10 +29,13 @@ Create. Some files require an API key or are not available for download.
 Use a compatible standard checkpoint for LoRAs. SDXS is for quick drafts.
 
 Use Export in Create or Export image in History to save PNG, lossless
-WebP, JPEG, TIFF or BMP. PNG with settings shares the prompt.
+WebP, JPEG, TIFF or BMP. Turn on Save to Pictures before picking
+a format to save a copy in Pictures/BNO. PNG with settings shares
+the prompt.
 
 For training
 
+Install the trainer from Train when you need it.
 Start with at least three images in a normal folder. The folder can
 have any name. The Train page controls repeats. The CPU trainer
 is experimental and can take a long time, even at small sizes.

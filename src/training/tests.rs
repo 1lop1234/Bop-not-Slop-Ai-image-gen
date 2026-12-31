@@ -504,3 +504,46 @@ fn native_bucket_mask_cache_resume() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn old_projects_and_queued_jobs_preserve_their_standard_base() -> Result<()> {
+    let old: Training =
+        serde_json::from_str(r#"{"base":"sdxl","sample_model":"comparison.safetensors"}"#)?;
+    assert!(old.checkpoint.is_none());
+    assert!(!old.follow_create);
+    assert!(Training::default().follow_create);
+    assert_eq!(
+        old.sample_model.as_deref(),
+        Some(Path::new("comparison.safetensors"))
+    );
+    Ok(())
+}
+
+#[test]
+fn selected_local_base_cannot_fall_back_to_stock() -> Result<()> {
+    let root = tempdir()?;
+    let mut t = dataset(root.path())?;
+    let file = root.path().join("local.safetensors");
+    t.checkpoint = Some(file.clone());
+    let worker = root.path().join("bop-trainer-v2");
+    fs::write(&worker, [])?;
+    let run = root.path().join("run");
+    let error = |settings: &Training, w: &Path| {
+        prepare(settings, w, &run)
+            .expect_err("job should be refused")
+            .to_string()
+    };
+    assert!(error(&t, &std::env::current_exe()?).contains("v2 trainer"));
+    assert!(error(&t, &worker).contains("unavailable"));
+    fs::write(&file, b"broken")?;
+    assert!(error(&t, &worker).contains("Invalid training checkpoint"));
+    fixture(&file, 4, 0x3c00)?;
+    assert!(error(&t, &worker).contains("incompatible UNet"));
+    t.checkpoint_stamp = Some(CheckpointStamp {
+        bytes: fs::metadata(&file)?.len() + 1,
+        modified_ms: 0,
+    });
+    assert!(error(&t, &worker).contains("changed since indexing"));
+    assert_eq!(fs::read_dir(&run)?.count(), 0);
+    Ok(())
+}

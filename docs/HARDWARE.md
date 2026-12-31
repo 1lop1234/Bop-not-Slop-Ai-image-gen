@@ -1,5 +1,15 @@
 # Hardware recommendations
 
+## Test image speed in 0.3.0
+
+After you close Welcome, a small invitation appears once in the bottom right of Create when BNO is idle, the engine and selected model files are present and at least two CPU threads are available. It stays for 15 seconds and gives you more time on hover. Dismiss it or open **Setup → Hardware → Test image speed** later.
+
+Open the preview and choose **Run test** to compare two CPU thread settings with the same engine, model and memory settings. BNO makes six temporary 256 × 256 drafts with a fixed prompt, seed and one generation step. Each setting gets one warmup and two timed drafts. You can cancel the test.
+
+BNO suggests a change only if both timed drafts finish faster and their average time drops by at least 10%. Choose the suggested setting to use it in Create. The test does not measure image quality, full resolution performance or training speed.
+
+## Hardware detection
+
 Open **Setup → Hardware** to inspect the launch snapshot. BNO checks this in the background and keeps manual engine selections. Memory can change as other programs start. Several GPUs do not share one memory budget. On machines with multiple NVIDIA devices, BNO omits the single GPU memory warning because the driver's device order may differ from the trainer's.
 
 - On Windows and Linux x64, first setup tests a Vulkan renderer when a loader or render device is present and falls back to CPU when that check fails. A loader alone does not establish GPU compatibility. Supported NVIDIA computers can also install the optional CUDA renderer.

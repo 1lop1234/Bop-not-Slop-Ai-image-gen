@@ -262,7 +262,9 @@ fn current_checkpoint_filter_only_keeps_confirmed_loras() -> Result<()> {
     }
     app.browse_loras();
     assert!(app.s.page == Page::Library);
-    assert!(app.browser.refine.compatible);
+    assert!(!app.browser.refine.compatible);
+    assert_eq!(app.visible(), [1, 2, 3, 4]);
+    app.browser.refine.compatible = true;
     assert_eq!(app.visible(), [1]);
     app.s.page = Page::Discover;
     assert_eq!(app.visible(), [1]);
@@ -301,5 +303,55 @@ fn remote_rank_and_cached_matches_apply_the_selected_providers_tags() -> Result<
     app.browser.refine.toggle("day", false);
     app.browser.refine.toggle("Night", false);
     assert_eq!(app.visible(), [0]);
+    Ok(())
+}
+
+#[test]
+fn versions_keep_different_families_selectable_without_merging_similar_titles() -> Result<()> {
+    let (_tmp, mut app) = studio()?;
+    let mut a = model(0, 31);
+    a.url = "https://civitai.com/models/10?modelVersionId=31".into();
+    let mut b = model(0, 32);
+    b.family = "Illustrious".into();
+    b.url = "https://civitai.com/models/10?modelVersionId=32".into();
+    let mut c = model(1, 33);
+    c.url = "https://civitai.red/models/10?modelVersionId=33".into();
+    c.name = a.name.clone();
+    app.s.selected = b.id().into();
+    app.models = vec![a, b, c];
+    let (cards, versions) = app.grouped(vec![0, 1, 2]);
+    assert_eq!(cards, vec![1, 2]);
+    assert_eq!(versions[&1], vec![0, 1]);
+    app.s.page = Page::Library;
+    assert_eq!(app.grouped(vec![0, 1, 2]).0, vec![0, 1, 2]);
+    Ok(())
+}
+
+#[test]
+fn broadening_family_preserves_words_tags_and_separate_library_filters() -> Result<()> {
+    let (_tmp, mut a) = studio()?;
+    a.s.page = Page::Discover;
+    a.browser.intercept_requests = true;
+    a.kind = Kind::Lora;
+    a.query = "ink".into();
+    a.browser.refine.toggle("blue", false);
+    a.family = "SD 1.5".into();
+    a.browser.refine.compatible = true;
+    a.show_all_families();
+    assert_eq!(a.family, "All");
+    assert!(!a.browser.refine.compatible);
+    assert_eq!(a.browser.refine.included, ["blue"]);
+    assert_eq!(a.query, "ink");
+    assert_eq!(a.pending, 4);
+    a.remember_filters();
+    a.restore_filters(Page::Library);
+    assert!(a.query.is_empty());
+    a.s.page = Page::Library;
+    a.query = "stone".into();
+    a.remember_filters();
+    a.restore_filters(Page::Discover);
+    assert_eq!(a.query, "ink");
+    assert_eq!(a.kind, Kind::Lora);
+    assert_eq!(a.browser.refine.included, ["blue"]);
     Ok(())
 }

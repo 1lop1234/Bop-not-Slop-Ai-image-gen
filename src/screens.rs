@@ -92,6 +92,17 @@ fn triangle(
 }
 
 fn render(app: &mut Studio, size: Vec2) -> Result<image::RgbImage> {
+    render_when(app, size, |_| true)
+}
+
+// Background checks can take more than two frames, especially on a busy host.
+// Give egui one extra frame to lay out the newly visible controls.
+fn render_when(
+    app: &mut Studio,
+    size: Vec2,
+    ready: impl Fn(&Studio) -> bool,
+) -> Result<image::RgbImage> {
+    let mut ready_last_frame = false;
     let ctx = app.ctx.clone();
     let mut atlas = Atlas::new();
     let mut screen = image::RgbImage::new(size.x as u32, size.y as u32);
@@ -116,7 +127,8 @@ fn render(app: &mut Studio, size: Vec2) -> Result<image::RgbImage> {
                 atlas.insert(id, (*source).clone());
             }
         }
-        if frame >= 2 && app.pending == 0 && !app.loading_covers() {
+        let settled = app.pending == 0 && !app.loading_covers() && ready(app);
+        if frame >= 2 && settled && ready_last_frame {
             ensure!(out.pixels_per_point == 1.);
             let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
             ensure!(!meshes.is_empty(), "empty UI");
@@ -132,6 +144,7 @@ fn render(app: &mut Studio, size: Vec2) -> Result<image::RgbImage> {
             }
             break;
         }
+        ready_last_frame = settled;
         if frame >= 2 {
             ensure!(
                 start.elapsed().as_secs() < 60,
@@ -181,9 +194,103 @@ fn capture() -> Result<()> {
         }
         {
             let temp = tempfile::tempdir()?;
+            let mut welcome = Studio::new(
+                &Context::default(),
+                temp.path().join("welcome"),
+                Instant::now(),
+            )?;
+            welcome.welcome_fixture();
+            render(&mut welcome, size)?.save(dir.join(format!("welcome{suffix}.png")))?;
+            let mut starter = Studio::new(
+                &Context::default(),
+                temp.path().join("recommended"),
+                Instant::now(),
+            )?;
+            starter.starter_fixture();
+            render(&mut starter, size)?.save(dir.join(format!("recommended{suffix}.png")))?;
+            let mut var = Studio::new(
+                &Context::default(),
+                temp.path().join("variations"),
+                Instant::now(),
+            )?;
+            var.s.page = Page::Create;
+            var.s.gen_settings.prompt = "A garden under a starry sky".into();
+            var.start_variations(Some(2..8));
+            render(&mut var, size)?.save(dir.join(format!("variations{suffix}.png")))?;
+            let mut offer = Studio::new(
+                &Context::default(),
+                temp.path().join("offer"),
+                Instant::now(),
+            )?;
+            offer.s.page = Page::Create;
+            offer.s.welcome_seen = true;
+            offer.s.view.reduced = true;
+            offer.benchmark.test_parallelism(4);
+            offer.s.workers.renderer = offer.root.join("sd-cli");
+            offer.s.gen_settings.model = offer.root.join("Sunroom.safetensors");
+            fs::write(&offer.s.workers.renderer, "fixture")?;
+            fs::write(&offer.s.gen_settings.model, "fixture")?;
+            render_when(&mut offer, size, |app| app.s.speed_offer_seen)?
+                .save(dir.join(format!("speed-offer{suffix}.png")))?;
+            ensure!(offer.s.speed_offer_seen && !offer.benchmark.busy());
+
+            let mut filters = Studio::new(
+                &Context::default(),
+                temp.path().join("filters"),
+                Instant::now(),
+            )?;
+            filters.s.page = Page::Discover;
+            filters.s.discovery.automatic = false;
+            filters.s.discovery.previews = false;
+            filters.query = "dragon #ink @rita -#sketch".into();
+            filters.browser.due = Some(0.);
+            for (n, name) in ["Ink Dragon", "Cloud Dragon", "Jade Dragon"]
+                .iter()
+                .enumerate()
+            {
+                let mut model = catalog::Model::default();
+                model.kind = Kind::Lora;
+                model.source = catalog::SOURCES[n].into();
+                model.name = name.to_string();
+                model.family = "SDXL".into();
+                model.creator = "rita".into();
+                model.tags = vec!["ink".into()];
+                model.url = format!("https://civitai.com/models/{}", n + 1);
+                filters.models.push(model);
+            }
+            render(&mut filters, size)?.save(dir.join(format!("filters{suffix}.png")))?;
             let mut app = Studio::new(&Context::default(), temp.path().into(), Instant::now())?;
+            app.s.page = Page::Create;
+            app.s.speed_offer_seen = true;
+            app.s.workers.renderer = app.root.join("sd-cli");
+            fs::write(&app.s.workers.renderer, "fixture")?;
+            let mut base = catalog::Model::default();
+            base.kind = Kind::Checkpoint;
+            base.family = "SDXL".into();
+            base.name = "Sunroom".into();
+            base.path = Some(app.root.join("Sunroom.safetensors"));
+            app.s.gen_settings.model = base.path.clone().unwrap();
+            fs::write(&app.s.gen_settings.model, "fixture")?;
+            app.models.push(base);
+            let mut adapter = catalog::Model::default();
+            adapter.kind = Kind::Lora;
+            adapter.name = "Watercolor".into();
+            adapter.family = "SD 1.5".into();
+            adapter.path = Some("watercolor.safetensors".into());
+            app.models.push(adapter.clone());
+            app.use_model(&adapter);
+            app.note.clear();
+            app.s.gen_settings.prompt = "Morning light on a coast, soft shadows with atmospheric haze and delicate wildflowers. ".repeat(32);
+            app.s.gen_settings.negative = "blur, watermark, artifacts, low resolution, ".repeat(32);
+            render(&mut app, size)?.save(dir.join(format!("create-long{suffix}.png")))?;
+            let mut app = Studio::new(
+                &Context::default(),
+                temp.path().join("review"),
+                Instant::now(),
+            )?;
             review_fixture(&mut app)?;
             render(&mut app, size)?.save(dir.join(format!("review{suffix}.png")))?;
+            ensure!(app.s.training.checkpoint.as_ref() == Some(&app.s.gen_settings.model));
         }
         if online {
             let ctx = Context::default();
@@ -214,12 +321,19 @@ fn review_fixture(app: &mut Studio) -> Result<()> {
         training,
     };
     app.s.page = Page::Train;
+    let mut checkpoint = catalog::Model::default();
+    checkpoint.kind = Kind::Checkpoint;
+    checkpoint.name = "Garden lights XL".into();
+    checkpoint.family = "SDXL 1.0".into();
+    checkpoint.path = Some("garden-lights-xl.safetensors".into());
+    app.s.gen_settings.model = checkpoint.path.clone().unwrap();
+    app.models.push(checkpoint);
     let t = &mut app.s.training;
     t.folder = app.root.join("Color studies");
     t.buckets = true;
     t.captions = true;
     t.sample_checkpoints = true;
-    t.sample_model = Some("example.safetensors".into());
+    t.sample_model = Some(app.s.gen_settings.model.clone());
     fs::create_dir(&t.folder)?;
     for (i, (width, height)) in [(192, 128), (128, 192), (160, 160)].into_iter().enumerate() {
         let path = t.folder.join(format!("Study {}.png", i + 1));

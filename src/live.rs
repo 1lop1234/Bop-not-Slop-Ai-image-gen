@@ -48,6 +48,9 @@ pub struct Live {
 }
 
 impl Live {
+    pub(crate) fn busy(&self) -> bool {
+        self.active.is_some()
+    }
     fn change(&mut self, request: Option<Draft>, now: Instant) {
         if self.request == request {
             return;
@@ -142,6 +145,7 @@ impl Live {
 impl Studio {
     fn preview_blocked(&self) -> bool {
         self.s.page != Page::Create
+            || self.benchmark.is_open()
             || self.active.is_some()
             || self.captions.busy()
             || self
@@ -167,11 +171,13 @@ impl Studio {
             .iter()
             .find(|m| m.path.as_ref() == Some(&g.model));
         let family = base.map_or("", |model| model.family.as_str());
-        let supported = presets::supports(g, family) && !g.effects.control;
+        let supported = presets::supports(g, family) && !g.effects.control && g.character.is_none();
         let busy = self.preview_blocked();
         let ready = !busy && supported && !self.s.workers.renderer.as_os_str().is_empty();
         let help = if busy {
             "Preview pauses while another job runs."
+        } else if g.character.is_some() {
+            "Character reference is available in Generate. Remove the profile to use Live Canvas."
         } else if g.effects.control {
             "Use Generate with ControlNet. Live drafts cannot preview guide images."
         } else if !supported {
@@ -229,7 +235,7 @@ impl Studio {
                 self.models
                     .iter()
                     .find(|a| a.path.as_ref() == Some(&l.path))
-                    .is_some_and(|a| a.compatible(m) == Some(false))
+                    .is_some_and(|a| self.needs_lora_review(a, m))
             })
         });
         let request = if mismatch {
@@ -272,7 +278,7 @@ impl Studio {
             }
         } else {
             let label = if mismatch {
-                "Incompatible LoRA"
+                "Review LoRA · Try anyway in Create"
             } else if self.live.request.is_none() && g.prompt.trim().is_empty() {
                 "Enter a prompt"
             } else if self.live.request.is_none() {

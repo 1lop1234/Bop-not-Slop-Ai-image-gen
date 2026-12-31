@@ -1,7 +1,8 @@
 //! Workspace for choosing a training target, preparing the data and comparing runs.
+mod base;
 mod validation;
 use crate::{
-    app::{Page, Pick, Studio},
+    app::{Page, Pick, Slot, Studio},
     icons,
     sky::*,
     studio::memory::Memory,
@@ -144,31 +145,6 @@ fn base_name(base: &str) -> &'static str {
 }
 
 fn parameters(ui: &mut Ui, t: &mut Training) -> bool {
-    section(ui, "Train LoRA");
-    title(ui, t.goal.label());
-    ui.add_space(3.);
-    ui.label("Training family").on_hover_text(
-        "Uses the standard weights for this family. Your Create checkpoint stays independent.",
-    );
-    ComboBox::from_id_salt("trainbase").icon(icons::combo_arrow)
-        .selected_text(base_name(&t.base))
-        .width(ui.available_width())
-        .show_ui(ui, |ui| {
-            for key in ["sdxl","sd15","sd21"] {
-                if ui.selectable_value(&mut t.base,key.into(),base_name(key)).changed() {
-                    t.apply_preference(t.preference);
-                }
-            }
-        }).response.on_hover_text("The trainer downloads the standard base for this family when needed. Allow several GB of free space.");
-    icons::external_link(
-        ui,
-        "Review base terms",
-        match t.base.as_str() {
-            "sdxl" => "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0",
-            "sd21" => "https://huggingface.co/nlightcho/stable-diffusion-2-1",
-            _ => "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5",
-        },
-    );
     ui.label("Trigger phrase");
     ui.add(
         TextEdit::singleline(&mut t.trigger)
@@ -270,6 +246,44 @@ impl Studio {
         let c = accent(self.s.view.theme);
         let width = (ctx.available_rect().width() * 0.265).clamp(285., 316.);
         show_panel(ctx, false, width, "training", |ui| {
+            section(ui, "Train LoRA");
+            title(ui, self.s.training.goal.label());
+            ui.add_space(3.);
+            let unsupported = self.training_base(ui);
+            let trainer_missing = self.missing(Slot::Trainer);
+            let mut base_issue = None;
+            if self.s.training.checkpoint.is_some() && !unsupported {
+                if let Some(info) = self.checked(Slot::Training) {
+                    if let Some(size) = info.size {
+                        let amount = training::scratch_bytes(size);
+                        let space = match info.free {
+                            Some(free) => {
+                                format!("{} needed · {} free", bytes(amount), bytes(free))
+                            }
+                            None => format!("{} temporary space needed", bytes(amount)),
+                        };
+                        ui.label(RichText::new(space).color(MUTED).size(12.))
+                            .on_hover_text("The selected model is copied into private training files. Keep extra room for samples and checkpoints.");
+                        if info.free.is_some_and(|n| n < amount) {
+                            base_issue = Some("Free up space for the training copy.");
+                        }
+                    } else {
+                        base_issue = Some(
+                            "Training base unavailable. Reconnect the drive or choose a file above.",
+                        );
+                    }
+                    if let Some(reason) = base_issue {
+                        ui.colored_label(Color32::LIGHT_RED, reason);
+                        if ui.link("Check again").clicked() {
+                            self.recheck(Slot::Training);
+                        }
+                    }
+                } else {
+                    let checking = "Checking training base…";
+                    hint(ui, checking);
+                    base_issue = Some(checking);
+                }
+            }
             if parameters(ui, &mut self.s.training) {
                 self.pick(Pick::Resume);
             }
@@ -282,18 +296,50 @@ impl Studio {
             row(ui, "Training steps", &steps.to_string());
             let worker = filename(&self.s.workers.trainer);
             memory.training(ui, t, count, &self.s.workers.trainer);
-            if worker.is_empty() {
+            if trainer_missing {
+                ui.colored_label(Color32::LIGHT_RED, "Trainer unavailable");
+                if full(ui, "Locate trainer").clicked() {
+                    self.pick(Pick::Trainer);
+                }
+                ui.horizontal(|ui| {
+                    if ui.link("Check again").clicked() {
+                        self.recheck(Slot::Trainer);
+                    }
+                    if ui.link("Install a trainer").clicked() {
+                        self.engine_options(true);
+                    }
+                });
+            } else if worker.is_empty() {
                 if self.installing(true) {
                     hint(ui, "Preparing your trainer…");
-                } else if full(ui, "Set up the trainer").clicked() {
-                    self.s.page = Page::Setup;
+                } else {
+                    if !training::ENGINE_INFO.is_empty()
+                        && full(ui, "Install trainer")
+                            .on_hover_text(training::ENGINE_INFO)
+                            .clicked()
+                    {
+                        self.enqueue(Task::AutoTrainer);
+                    }
+                    if ui
+                        .link("Choose another trainer")
+                        .on_hover_text("Select a compatible trainer in Setup.")
+                        .clicked()
+                    {
+                        self.engine_options(true);
+                    }
                 }
             } else {
                 ui.add(Label::new(RichText::new(format!("Trainer   ·   {worker}")).color(MUTED).size(12.)).truncate())
                     .on_hover_text(if matches!(worker.as_str(), "bop-trainer" | "bop-trainer.exe" | "bop-trainer-v2" | "bop-trainer-v2.exe") {
                         "CPU training can take a long time and may exceed the RAM estimate. Start with SD 1.5 and Quick."
                     } else {self.hardware.as_str()});
-                let blocked = if let Some(reason) = t.worker_error(&self.s.workers.trainer) {
+                let blocked = if unsupported {
+                    Some(
+                        "Choose a complete local SD 1.5, SD 2.1 or SDXL checkpoint, or a standard base.",
+                    )
+                } else if base_issue.is_some() {
+                    base_issue
+                } else if let Some(reason) = t.worker_error(&self.s.workers.trainer) {
                     Some(reason)
                 } else if t.sample_checkpoints
                     && (self.s.workers.renderer.as_os_str().is_empty()
@@ -317,7 +363,9 @@ impl Studio {
                     .add_enabled_ui(blocked.is_none(), |ui| primary(ui, "Train LoRA", c))
                     .inner
                     .clicked();
-                if let Some(reason) = blocked {
+                if let Some(reason) = blocked
+                    && blocked != base_issue
+                {
                     hint(ui, reason);
                 }
                 if clicked {
@@ -405,7 +453,7 @@ impl Studio {
                         list=Some(entries);
                     }
                     let entries=list.unwrap_or_default();
-                    ui.label(RichText::new(format!("{}   ·   {}",short(&t.trigger,16),base_name(&t.base))).font(strong(13.))).on_hover_text(format!("Run {}\n{}",job.id,t.goal.validation(&t.trigger)));
+                    ui.label(RichText::new(format!("{}   ·   {}",short(&t.trigger,16),t.checkpoint.as_deref().map(|p|base::title(p,18)).unwrap_or_else(||base_name(&t.base).into()))).font(strong(13.))).on_hover_text(format!("Run {}\n{}",job.id,t.goal.validation(&t.trigger)));
                     if let Some(path)=job.output.as_ref() {
                         if ui.button("Test final LoRA").clicked() {
                             choice=Some((t,path.clone(),false));
@@ -443,29 +491,36 @@ impl Studio {
                     "Checkpoint selected. Keep the training images and their order unchanged.",
                 );
             } else {
-                let base = base_name(&settings.base);
+                let base = settings.base.clone();
                 let prompt = settings.goal.validation(&settings.trigger);
-                self.stage_test(base, prompt, path);
+                self.stage_test(&base, settings.checkpoint.clone(), prompt, path);
             }
         }
     }
 
-    fn stage_test(&mut self, base: &str, prompt: String, path: PathBuf) {
-        use bop_not_slop::{catalog::Kind, generation::Generation};
+    fn stage_test(
+        &mut self,
+        base: &str,
+        trained_on: Option<PathBuf>,
+        prompt: String,
+        path: PathBuf,
+    ) {
+        use bop_not_slop::generation::Generation;
         let mut choices = self
             .models
             .iter()
-            .filter(|m| {
-                m.kind == Kind::Checkpoint
-                    && (m.family == base || (m.family == "SDXL 1.0" && base == "SDXL"))
-            })
+            .filter(|m| validation::compatible(base, m))
             .filter_map(|m| m.path.as_ref());
-        let model = choices
-            .clone()
-            .find(|p| **p == self.s.gen_settings.model)
-            .or_else(|| choices.next())
-            .cloned()
+        let model = trained_on
+            .or_else(|| {
+                choices
+                    .clone()
+                    .find(|p| **p == self.s.gen_settings.model)
+                    .or_else(|| choices.next())
+                    .cloned()
+            })
             .unwrap_or_default();
+        let base = base_name(base);
         let edge = if base == "SDXL" { 1024 } else { 512 };
         let previous = &self.s.gen_settings;
         let g = Generation {

@@ -145,6 +145,7 @@ impl Studio {
         indices: &[usize],
         cols: usize,
         focus: Option<usize>,
+        versions: &std::collections::HashMap<usize, Vec<usize>>,
     ) {
         let spacing = ui.spacing().item_spacing.y;
         let w = (ui.available_width() + GAP - 8.) / (cols as f32) - GAP;
@@ -184,7 +185,23 @@ impl Studio {
                         } else {
                             None
                         };
-                        if let Some(event) = self.model_card(ui, &m, rect, cover.as_ref()) {
+                        let version_count = versions.get(&index).map_or(1, Vec::len);
+                        // Show the version instead of repeating the same popularity count
+                        // on consecutive cards. Only inspect neighbors of visible items.
+                        let pos = row * cols + j;
+                        let variants = !m.version.is_empty()
+                            && [pos.wrapping_sub(1), pos + 1]
+                                .into_iter()
+                                .filter_map(|n| indices.get(n))
+                                .any(|&n| {
+                                    let other = &self.models[n];
+                                    other.name == m.name
+                                        && other.source == m.source
+                                        && other.version != m.version
+                                });
+                        if let Some(event) =
+                            self.model_card(ui, &m, rect, cover.as_ref(), variants, version_count)
+                        {
                             action = Some((event, m));
                         }
                     }
@@ -211,6 +228,8 @@ impl Studio {
         m: &Model,
         r: Rect,
         cover: Option<&TextureHandle>,
+        variants: bool,
+        version_count: usize,
     ) -> Option<Action> {
         let id = ui.id().with(("model-card", m.id()));
         let selected = self.right && m.id() == self.s.selected;
@@ -221,7 +240,11 @@ impl Studio {
             WidgetInfo::labeled(
                 WidgetType::Button,
                 true,
-                format!("{} · {}", m.name, m.source),
+                if variants {
+                    format!("{} · {} · {}", m.name, m.version, m.source)
+                } else {
+                    format!("{} · {}", m.name, m.source)
+                },
             )
         });
         let mut action = main.clicked().then_some(Action::Open);
@@ -262,6 +285,25 @@ impl Studio {
         let pill = Rect::from_min_size(r.min + vec2(10., 10.), type_label.size() + vec2(18., 8.));
         p.rect_filled(pill, 8, black);
         p.galley(pill.min + vec2(9., 4.), type_label, TEXT);
+        if version_count > 1 || m.path.is_some() {
+            let label = match (m.path.is_some(), version_count) {
+                (true, 1) => "Installed".into(),
+                (true, n) => format!("Installed · {n} versions"),
+                (_, n) => format!("{n} versions"),
+            };
+            let color = if m.path.is_some() {
+                Color32::from_rgb(113, 226, 184)
+            } else {
+                TEXT
+            };
+            let galley = p.layout_no_wrap(label, strong(11.), color);
+            let badge = Rect::from_min_size(
+                image.left_bottom() + vec2(10., -33.),
+                galley.size() + vec2(16., 8.),
+            );
+            p.rect_filled(badge, 7, black);
+            p.galley(badge.min + vec2(8., 4.), galley, color);
+        }
         let ctr = r.right_top() + vec2(-25., 25.);
         let save = ui
             .interact(
@@ -313,7 +355,18 @@ impl Studio {
         } else {
             (Icon::Download, m.downloads)
         };
-        if amount > 0 && x + 56. < r.right() - 43. {
+        if variants && x + 32. < r.right() - 48. {
+            let mut job = epaint::text::LayoutJob::simple_singleline(
+                short(&m.version, 64),
+                FontId::proportional(12.),
+                MUTED,
+            );
+            job.wrap.max_width = r.right() - 48. - x;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let text = p.layout_job(job);
+            p.galley(pos2(x, subtitle.y - text.size().y * 0.5), text, MUTED);
+        } else if amount > 0 && x + 56. < r.right() - 43. {
             stat.paint(p, pos2(x + 6., subtitle.y), 14., MUTED);
             x += 17.;
             p.text(
@@ -337,7 +390,7 @@ impl Studio {
             if m.kind == Kind::Other {
                 (Icon::Warning, "Inspect component", Action::Open)
             } else if mismatch {
-                (Icon::Warning, "Choose a compatible base", Action::Open)
+                (Icon::Warning, "Review pairing in Create", Action::Use)
             } else {
                 (Icon::Check, "Use in Create", Action::Use)
             }

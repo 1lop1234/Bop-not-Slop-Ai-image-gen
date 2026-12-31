@@ -2,17 +2,10 @@
 //! cancellable queue, after the trainer has released its device memory.
 use super::*;
 use crate::app::Msg;
-use bop_not_slop::{
-    catalog::{Kind, Model},
-    generation::Generation,
-    runtime::Job,
-    training::review,
-};
+use bop_not_slop::{catalog::Model, generation::Generation, runtime::Job, training::review};
 
 pub(super) fn compatible(base: &str, model: &Model) -> bool {
-    model.kind == Kind::Checkpoint
-        && model.path.is_some()
-        && (model.family == base_name(base) || (base == "sdxl" && model.family == "SDXL 1.0"))
+    super::base::family(model) == Some(base)
 }
 
 fn scene(t: &Training) -> String {
@@ -76,8 +69,8 @@ impl Studio {
             ui.checkbox(&mut t.sample_checkpoints,"Render after training").on_hover_text("Queue a fixed test for each checkpoint and a second scene for the final LoRA. Adds render time. Training weights stay unchanged.");
             if !t.sample_checkpoints {return;}
             let candidates=self.models.iter().filter(|m|compatible(&t.base,m));
-            let selected=t.sample_model.as_ref().or(Some(&self.s.gen_settings.model));
-            let path=candidates.clone().find(|m|m.path.as_ref()==selected).or_else(||candidates.clone().next()).and_then(|m|m.path.clone());
+            let selected=t.sample_model.as_ref().or(t.checkpoint.as_ref()).or(Some(&self.s.gen_settings.model));
+            let path=if t.checkpoint.is_some(){selected.cloned()}else{candidates.clone().find(|m|m.path.as_ref()==selected).or_else(||candidates.clone().next()).and_then(|m|m.path.clone())};
             t.sample_model=path;
             ComboBox::from_id_salt("sample-checkpoint").icon(icons::combo_arrow)
                 .selected_text(t.sample_model.as_deref().map(|p|short(&filename(p),23)).unwrap_or_else(||"Add a matching checkpoint".into()))
@@ -85,7 +78,7 @@ impl Studio {
                     for m in candidates {
                         ui.selectable_value(&mut t.sample_model,m.path.clone(),short(&m.name,32)).on_hover_text(&m.name);
                     }
-                }).response.on_hover_text("Used only to render comparison images. The training family is unchanged.");
+                }).response.on_hover_text("Used only for comparison images. The training base stays unchanged.");
             ui.add(TextEdit::singleline(&mut t.sample_prompt).hint_text("Test scene · auto")).on_hover_text(scene(t));
             ui.horizontal(|ui|{
                 ui.label("Seed");

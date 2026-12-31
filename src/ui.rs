@@ -32,6 +32,14 @@ pub fn setup(ctx: &Context) {
         s.spacing.button_padding = vec2(11., 6.);
         s.spacing.interact_size.y = 28.;
         s.spacing.text_edit_width = 175.;
+        let bar = &mut s.spacing.scroll;
+        bar.floating = true;
+        bar.bar_width = 8.;
+        bar.floating_width = 4.;
+        bar.floating_allocated_width = 5.;
+        bar.dormant_handle_opacity = 0.34;
+        bar.active_handle_opacity = 0.52;
+        bar.interact_handle_opacity = 0.78;
         s.spacing.slider_width = 135.;
         s.spacing.combo_width = 118.;
         s.visuals.override_text_color = Some(TEXT);
@@ -119,6 +127,28 @@ pub fn full(ui: &mut Ui, s: &str) -> Response {
         .on_hover_cursor(CursorIcon::PointingHand)
 }
 pub fn show_panel(ctx: &Context, left: bool, width: f32, id: &str, body: impl FnOnce(&mut Ui)) {
+    panel_frame(ctx, left, width, id, |ui| panel_scroll(ui, id, 0., body));
+}
+
+pub(super) fn panel_scroll(ui: &mut Ui, id: &str, footer: f32, body: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical()
+        .id_salt(id)
+        .max_height((ui.available_height() - footer).max(64.))
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+            ui.spacing_mut().slider_width = (ui.available_width() - 106.).clamp(68., 135.);
+            body(ui);
+        });
+}
+
+pub(super) fn panel_frame(
+    ctx: &Context,
+    left: bool,
+    width: f32,
+    id: &str,
+    body: impl FnOnce(&mut Ui),
+) {
     let side = if left {
         SidePanel::left(Id::new(id))
     } else {
@@ -130,23 +160,24 @@ pub fn show_panel(ctx: &Context, left: bool, width: f32, id: &str, body: impl Fn
         top: 4,
         bottom: 12,
     });
+    let min = match id {
+        "filters" => 198.,
+        "compose" => 246.,
+        "training" => 288.,
+        _ => 224.,
+    };
+    let fraction = if id == "training" { 0.52 } else { 0.36 };
+    let max = (ctx.screen_rect().width() * fraction).clamp(width, 680.);
     side.frame(frame)
-        .resizable(false)
-        .exact_width(width)
+        .resizable(true)
+        .default_width(width)
+        .width_range(min..=max)
         .show_separator_line(false)
         .show(ctx, |ui| {
             card().show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 ui.set_min_width(ui.available_width());
-                ScrollArea::vertical()
-                    .id_salt(id)
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-                        ui.spacing_mut().slider_width =
-                            (ui.available_width() - 106.).clamp(68., 135.);
-                        body(ui);
-                    });
+                body(ui);
             });
         });
 }
@@ -260,4 +291,50 @@ pub fn switch(ui: &mut Ui, text: &str, value: &mut bool, color: Color32, reduced
         Color32::WHITE,
     );
     response.on_hover_cursor(CursorIcon::PointingHand);
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+    #[test]
+    fn both_panel_edges_drag_and_leave_room_for_the_canvas() {
+        for left in [true, false] {
+            let ctx = Context::default();
+            setup(&ctx);
+            let frame = |edge: f32, pressed: Option<bool>| {
+                let pos = pos2(if left { edge } else { 1000. - edge }, 200.);
+                let mut events = vec![Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 650.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show_panel(ctx, left, 284., "compose", |ui| {
+                            ui.label("Panel");
+                        });
+                    },
+                );
+                eframe::egui::containers::panel::PanelState::load(&ctx, Id::new("compose"))
+                    .unwrap()
+                    .size()
+                    .x
+            };
+            let initial = frame(284., None);
+            frame(initial, Some(true));
+            assert!(frame(338., None) > initial);
+            assert!(frame(500., None) <= 360.);
+            assert!(frame(150., None) < initial);
+            assert!(frame(150., Some(false)) >= 246.);
+        }
+    }
 }

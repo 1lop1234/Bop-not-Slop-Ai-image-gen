@@ -22,6 +22,21 @@ pub fn choose_checkpoint(
     if m.kind != bop_not_slop::catalog::Kind::Checkpoint {
         return;
     }
+    // A first SD 1.x draft at the app's 1024 default would process four
+    // times as many pixels as its native 512 canvas. Leave edits alone.
+    if matches!(m.family.as_str(), "SD 1.4" | "SD 1.5")
+        && g.model.as_os_str().is_empty()
+        && g.init.is_none()
+        && g.mask.is_none()
+        && !g.split_model
+        && (g.width, g.height, g.steps, g.cfg) == (1024, 1024, 24, 6.)
+        && g.sampler == "auto"
+        && g.scheduler == "auto"
+    {
+        g.width = 512;
+        g.height = 512;
+        g.cfg = 7.;
+    }
     let starter = g.steps == 1
         && g.cfg == 1.
         && g.sampler == "auto"
@@ -29,7 +44,10 @@ pub fn choose_checkpoint(
         && models
             .iter()
             .any(|x| x.family == "SDXS" && x.path.as_ref() == Some(&g.model));
-    g.model.clone_from(path);
+    if g.model != *path {
+        g.character = None;
+        g.model.clone_from(path);
+    }
     if m.family == "SDXS" {
         g.sdxs_defaults();
     } else if starter {
@@ -300,6 +318,43 @@ mod tests {
 mod transitions {
     use super::*;
     use bop_not_slop::catalog::{Kind, Model};
+    #[test]
+    fn first_sd15_uses_native_size_without_rewriting_edits_or_other_families() {
+        let mut base = Model::default();
+        base.kind = Kind::Checkpoint;
+        base.path = Some("model.safetensors".into());
+        base.family = "SD 1.5".into();
+        let mut g = Generation::default();
+        choose_checkpoint(&mut g, &base, &[]);
+        assert_eq!((g.width, g.height, g.cfg), (512, 512, 7.));
+        for mut modified in [
+            Generation {
+                width: 768,
+                ..Default::default()
+            },
+            Generation {
+                model: "other.safetensors".into(),
+                ..Default::default()
+            },
+            Generation {
+                init: Some("art.png".into()),
+                ..Default::default()
+            },
+            Generation {
+                cfg: 5.,
+                ..Default::default()
+            },
+        ] {
+            let expected = (modified.width, modified.height, modified.cfg);
+            choose_checkpoint(&mut modified, &base, &[]);
+            assert_eq!((modified.width, modified.height, modified.cfg), expected);
+        }
+        base.family = "SDXL".into();
+        let mut g = Generation::default();
+        choose_checkpoint(&mut g, &base, &[]);
+        assert_eq!((g.width, g.height, g.cfg), (1024, 1024, 6.));
+    }
+
     #[test]
     fn leaving_starter_fixes_defaults_and_preserves_edits() {
         let mut tiny = Model::default();
