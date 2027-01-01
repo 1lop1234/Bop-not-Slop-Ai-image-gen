@@ -97,6 +97,57 @@ impl Studio {
             }
         }
         self.model_actions(ui, Kind::Checkpoint);
+        if let Some(missing) = self.anima_requirements() {
+            self.anima_setup(ui, missing);
+        }
+    }
+
+    pub(crate) fn anima_requirements(&self) -> Option<[bool; 2]> {
+        let [llm, vae] = self.checked(Slot::Model)?.anima_missing?;
+        let g = &self.s.gen_settings;
+        Some([llm && g.llm.is_none(), vae && g.vae.is_none()])
+    }
+
+    fn anima_setup(&mut self, ui: &mut Ui, required: [bool; 2]) {
+        if !required.contains(&true) {
+            ui.weak("Anima · Files selected")
+                .on_hover_text("BNO uses the text encoder and VAE for this render only. Your choices in Separate weights take priority.");
+            return;
+        }
+        let mut total = 0;
+        let mut pending = Vec::new();
+        for (weight, missing) in generation::anima_weights().into_iter().zip(required) {
+            if !missing {
+                continue;
+            }
+            if self.s.jobs.iter().any(|j| {
+                matches!(&j.task, Task::Weight(name) if *name == weight.name)
+                    && matches!(j.status, Status::Running | Status::Waiting)
+            }) {
+                if ui.link("Anima setup · View queue").clicked() {
+                    self.s.page = Page::Queue;
+                }
+                return;
+            }
+            total += weight.bytes;
+            pending.push(weight);
+        }
+        if let Some(first) = pending.first() {
+            let help = pending
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let install = full(ui, &format!("Set up Anima · {}", bytes(total)))
+                .on_hover_text(format!("Download and verify the missing files for this model.\n{help}\nAlready have them? Choose them in Separate weights."))
+                .clicked();
+            icons::external_link(ui, &first.license, &first.source);
+            if install {
+                for weight in pending {
+                    self.enqueue(Task::Weight(weight.name));
+                }
+            }
+        }
     }
 
     pub(super) fn lora_picker(&mut self, ui: &mut Ui) {
@@ -286,6 +337,8 @@ impl Studio {
             (Color32::LIGHT_RED,"Add a base model. Click to open Welcome.",Page::Create)
         }else if self.checked(Slot::Renderer).is_none()||self.checked(Slot::Model).is_none(){
             (THEMES[0],"Checking files. Click to check again.",Page::Create)
+        }else if self.anima_requirements().is_some_and(|missing| missing.contains(&true)) {
+            (amber,"This Anima model needs extra files. Choose Set up Anima or select files in Separate weights.",Page::Create)
         }else if mismatch{
             (amber,"Some LoRAs may behave differently or have no effect. Click to review.",Page::Create)
         }else if self.vram>0 && g.backend!="cpu" && g.vram_gb.saturating_mul(1024)>self.vram {
@@ -384,6 +437,48 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn anima_setup_click_only_queues_missing_files_once() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx, dir.path().into(), Instant::now())?;
+        let draw = |app: &mut Studio, click: Option<Pos2>| {
+            let mut input = RawInput::default();
+            if let Some(pos) = click {
+                input.events.push(eframe::egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(eframe::egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.anima_setup(ui, [false, true]));
+            })
+            .shapes
+            .into_iter()
+            .find_map(|s| match s.shape {
+                Shape::Text(t) if t.galley.text().contains("Set up Anima") => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            })
+        };
+        let pos = draw(&mut app, None).expect("offer");
+        assert!(app.s.jobs.is_empty());
+        draw(&mut app, Some(pos));
+        assert!(draw(&mut app, None).is_none());
+        assert_eq!(app.s.jobs.len(), 1);
+        assert!(
+            matches!(&app.s.jobs[0].task, Task::Weight(name) if name == "Anima · Qwen Image VAE")
+        );
+        assert!(app.s.detector.is_none());
+        Ok(())
+    }
+
     #[test]
     fn long_prompt_fields_grow_then_cap_independently() {
         let ctx = Context::default();

@@ -1,4 +1,4 @@
-//! Content-addressed, resumable installs. A successful network request alone is
+//! Verified, resumable installs. A successful network request alone is
 //! insufficient to promote a partial file to the library.
 use super::{
     Model,
@@ -141,6 +141,116 @@ fn verify(file: &mut File, model: &Model, hash: Sha256) -> Result<()> {
     Ok(())
 }
 
+// Provider labels are untrusted. Keep each part bounded in UTF-8 bytes,
+// including on filesystems with a 255-byte component limit.
+fn label_part(label: &str, limit: usize) -> String {
+    let mut part = String::new();
+    let mut space = false;
+    for c in label.chars() {
+        if !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.' | '(' | ')' | '+') {
+            space = true;
+            continue;
+        }
+        if space && !part.is_empty() {
+            part.push(' ');
+        }
+        space = false;
+        if c == '.' && part.ends_with('.') {
+            continue;
+        }
+        if part.len() + c.len_utf8() > limit {
+            break;
+        }
+        part.push(c);
+    }
+    part.trim_matches([' ', '.', '-']).to_owned()
+}
+
+fn display_stem(model: &Model) -> String {
+    let mut title = label_part(&model.name, 80);
+    if title.is_empty() {
+        title = if model.kind == super::Kind::Lora {
+            "LoRA"
+        } else {
+            "Model"
+        }
+        .into();
+    }
+    // Windows also treats device names followed by a period as reserved.
+    let first = title
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(first.as_str(), "AUX" | "CON" | "NUL" | "PRN")
+        || first
+            .strip_prefix("LPT")
+            .or_else(|| first.strip_prefix("COM"))
+            .is_some_and(|s| {
+                matches!(
+                    s,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    {
+        title.insert(0, '_');
+    }
+    let version = label_part(&model.version, 36);
+    if !version.is_empty() && !version.eq_ignore_ascii_case(&title) {
+        title.push_str(" - ");
+        title.push_str(&version);
+    }
+    title
+}
+
+// A provider can change titles or mirror a version under a different name.
+// The short suffix only narrows the search. Never reuse a file on that basis.
+fn find_existing(
+    dir: &Path,
+    dest: &Path,
+    legacy: &Path,
+    suffix: &str,
+    model: &Model,
+    cancel: &AtomicBool,
+) -> Result<Option<Model>> {
+    let verify_at = |path: &Path| -> Result<Model> {
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() == model.bytes,
+            "Unexpected install target. Check the existing model file."
+        );
+        let mut file = File::open(path)?;
+        let hash = hash_prefix(&mut file, model.bytes, cancel)?;
+        verify(&mut file, model, hash)?;
+        let mut found = model.clone();
+        found.path = Some(path.to_owned());
+        found.modified_ms = super::local::modified_ms(&file);
+        Ok(found)
+    };
+    for path in [dest, legacy] {
+        match path.symlink_metadata() {
+            Ok(_) => return verify_at(path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        check(cancel)?;
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .ends_with(suffix.as_bytes())
+            && let Ok(found) = verify_at(&entry.path())
+        {
+            return Ok(Some(found));
+        }
+    }
+    check(cancel)?;
+    Ok(None)
+}
+
 /// Installs one public SafeTensor without overwriting an existing file.
 /// Send the token only for the exact provider selected by the user.
 pub fn install(
@@ -166,24 +276,21 @@ pub(super) fn install_with(
     download_url(model)?;
     fs::create_dir_all(dir)?;
     let dir = dir.canonicalize()?;
-    let stem = format!("bns-{}", model.sha256.to_ascii_lowercase());
-    let dest = dir.join(format!("{stem}.safetensors"));
+    // Preserve the original staging names so interrupted downloads can
+    // resume across upgrades and provider title changes.
+    let digest = model.sha256.to_ascii_lowercase(); // validated by download_url
+    let stem = format!("bns-{digest}");
+    let suffix = format!(" [{}].safetensors", &digest[..12]);
+    let dest = dir.join(format!("{}{suffix}", display_stem(model)));
+    let legacy = dir.join(format!("{stem}.safetensors"));
+    if let Some(existing) = find_existing(&dir, &dest, &legacy, &suffix, model, cancel)? {
+        progress(model.bytes, model.bytes);
+        return Ok(existing);
+    }
     let part = dir.join(format!(".{stem}.part"));
     let tagfile = dir.join(format!(".{stem}.etag"));
     let mut installed = model.clone();
     installed.path = Some(dest.clone());
-    if dest.try_exists()? {
-        ensure!(
-            dest.symlink_metadata()?.is_file(),
-            "Install target is not a regular file."
-        );
-        let mut existing = File::open(&dest)?;
-        let hash = hash_prefix(&mut existing, model.bytes, cancel)?;
-        verify(&mut existing, model, hash)?;
-        installed.modified_ms = super::local::modified_ms(&existing);
-        progress(model.bytes, model.bytes);
-        return Ok(installed);
-    }
     // Inspect links themselves, including dangling ones. Only create new files
     // with create_new to avoid following links introduced between checks.
     let regular_file = |path: &Path| -> Result<bool> {

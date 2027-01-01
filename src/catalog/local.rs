@@ -104,6 +104,21 @@ pub(crate) fn tensor_header(file: &mut File, bytes: u64) -> Result<Metadata> {
     Ok(metadata)
 }
 
+// Both the 2B and 2.9B releases have a built-in prompt adapter. It isn't
+// the Qwen text encoder. Never infer a split export from a display name.
+pub(crate) fn is_anima(metadata: &Metadata) -> bool {
+    ["model.diffusion_model.", "diffusion_model.", ""]
+        .iter()
+        .any(|prefix| {
+            [
+                "llm_adapter.embed.weight",
+                "blocks.0.adaln_modulation_cross_attn.1.weight",
+            ]
+            .iter()
+            .all(|key| metadata.info(&format!("{prefix}{key}")).is_some())
+        })
+}
+
 fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str>, Credits)> {
     let metadata = tensor_header(file, bytes)?;
     let get = |key: &str| metadata.metadata().as_ref()?.get(key).map(String::as_str);
@@ -115,9 +130,12 @@ fn read_header(file: &mut File, bytes: u64) -> Result<(Kind, Option<&'static str
     .into_iter()
     .filter_map(get)
     .find_map(family_hint);
+    if is_anima(&metadata) {
+        family = Some("Anima");
+    }
     let mut lora =
         get("ss_network_module").is_some_and(|s| s.contains("lora") || s.contains("lycoris"));
-    let mut checkpoint = false;
+    let mut checkpoint = family == Some("Anima");
     for (key, info) in metadata.tensors() {
         lora |= key.starts_with("lora_")
             || key.contains(".lora_")

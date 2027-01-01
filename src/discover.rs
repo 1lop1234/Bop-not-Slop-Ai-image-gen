@@ -604,17 +604,31 @@ impl Studio {
                         bytes(m.bytes)
                     }
                 );
+                let local = self.s.page == Page::Library && m.path.is_some();
+                let (row, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::hover());
+                let mut body = row;
+                if local {
+                    let width = if row.width() < 340. { 146. } else { 200. };
+                    let actions = Rect::from_center_size(
+                        row.right_center() - vec2(width / 2., 0.),
+                        vec2(width, 32.),
+                    );
+                    body.max.x = actions.left() - 8.;
+                    if let Some(action) = self.library_buttons(ui, &m, actions) {
+                        self.act_on_model(action, &m);
+                    }
+                }
                 if ui
-                    .add_sized(
-                        [ui.available_width(), 54.],
+                    .place(
+                        body,
                         Button::new(text)
                             .selected(m.id() == self.s.selected)
                             .truncate(),
                     )
                     .clicked()
                 {
-                    self.s.selected = m.id().into();
-                    self.right = true;
+                    self.act_on_model(grid::Action::Open, &m);
                 }
             }
         });
@@ -889,21 +903,26 @@ impl Studio {
                     .is_some_and(|b| m.compatible(b) == Some(false));
             if m.kind == Kind::Other {
                 hint(ui, "Component or unknown model type");
-            } else if primary(
-                ui,
-                if mismatch {
-                    "Review in Create"
+            } else if primary(ui, "Use in Create", col)
+                .on_hover_text(if mismatch {
+                    "Review this pairing in Create before generating."
                 } else {
-                    "Use in Create"
-                },
-                col,
-            )
-            .clicked()
+                    "Open this model in Create"
+                })
+                .clicked()
             {
                 self.use_model(m);
             }
             ui.add(Label::new(RichText::new(filename(path)).size(12.)).truncate())
                 .on_hover_text(path.display().to_string());
+            if self.s.page == Page::Library
+                && Icon::Trash
+                    .full(ui, "Delete model file")
+                    .on_hover_text("Review the file and confirm before deleting.")
+                    .clicked()
+            {
+                self.request_model_removal(m);
+            }
         } else if self.pending_model(m) {
             if Icon::Busy.full(ui, "View download").clicked() {
                 self.s.page = Page::Queue;

@@ -2,7 +2,7 @@
 
 [Download the Windows x64 EXE](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop.exe) or [download the Linux x64 app](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop-Linux-x64). The Windows preview is unsigned. GitHub also lists source archives for developers. You can skip those when installing.
 
-## Welcome to 0.3.0
+## Welcome to BNO
 
 The welcome card appears once for new and existing workspaces. Returning users keep their saved page and settings. Suggested Forge and ComfyUI folders start unchecked. Select one or more, choose a different folder, or drop a folder on the card. **Add selected** reads supported files in place. BNO selects a single detected base if Create has no selection. Folders never add a whole stack of LoRAs. **Discover models** goes to the online grid. Skip the card with Escape or **Skip for now** and reopen it from **Setup → Reopen welcome**.
 
@@ -22,12 +22,12 @@ BNO checks the [latest stable GitHub Release](https://github.com/1lop1234/Bop-no
 
 On first launch, BNO checks downloaded components against pinned sizes and SHA-256 hashes. If setup was interrupted, open **Queue → Retry**. Custom engine paths stay selected. The managed CPU trainer from 0.1.1 upgrades to v2 once on supported x64 systems. Keep any old directory that still contains selected components.
 
-## Version 0.3.0 files
+## Version 0.3.1 files
 
-- [Checksums](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/blob/downloads/v0.3.0/SHA256SUMS.txt)
-- [Platform notices and versioned downloads](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.0)
-- [Corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.3.0/trainer-source.tar.gz) and [worker licenses](trainer-licenses/README.md)
-- [Previous release](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/tag/v0.2.0)
+- [Checksums](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/blob/downloads/v0.3.1/SHA256SUMS.txt)
+- [Platform notices and versioned downloads](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.1)
+- [Corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.3.1/trainer-source.tar.gz) and [worker licenses](trainer-licenses/README.md)
+- [Previous release](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/tag/v0.3.0)
 
 ## Maintainer checklist
 

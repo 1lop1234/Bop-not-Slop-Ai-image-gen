@@ -13,6 +13,14 @@ Open a card for its details, version, terms and available actions. The star save
 
 In 0.3.0, Discover searches the selected platforms one second after you stop typing. Enter or the search button submits immediately. While the search is pending, the grid distinguishes local results from an online search in progress. Identical requests share work and reuse recent results for 30 seconds. Use **Refresh** to fetch again. Turn off **Filters → Search after a pause** to submit manually. Library, All cached, Favorites, Installed and Saved stay local.
 
+## Using and removing files in Library
+
+Choose **Use in Create** on an installed base model to select it, or on a LoRA to add it to the stack. The action is available on cards, rows and in details. You can review an unfamiliar pairing before generating.
+
+**Delete** opens a confirmation with the exact file path. **Remove from Library** clears the listing and its Create selection while keeping the file. Add the file or its folder again to restore the listing. **Move to Recycle Bin** on Windows or **Move to Trash** on Linux moves that file out of its folder. Other apps using that path will lose access. Saved images and past jobs stay in History. Restore the model to its original path if a saved recipe needs it again.
+
+Finish active work and queued jobs first. BNO refuses folders, symbolic links, and files whose size or modification time changed since indexing. A failed move keeps the library entry. Windows recycling requires a supported local fixed drive. Linux uses the desktop trash service through `/usr/bin/gio`.
+
 ## Finding a model
 
 Discover groups versions from the same provider listing on one card. Open the version menu to see all matching releases. Check the family, size and terms of your selection before installing. Different creators’ listings stay separate even if their titles match. Library keeps individual files visible. A completed download in **Queue** offers **Use in Create** or a chance to review a mismatch. Retrying a job after a trial expires asks about the original pair again.
@@ -43,7 +51,8 @@ Online covers are restricted to Civitai image level 1 or Tensor covers marked `E
 
 - An eligible public weight must have a successful provider scan, a SafeTensor record, a known size up to 128 GiB and a SHA-256 digest. Restricted, ambiguous and unsupported records can still link back to the creator.
 - The installer checks free space and streams into a locked partial file. Retrying a partial transfer requests a byte range only with a strong ETag. The same validator and exact range must be returned. Responses without strong validators restart from byte zero. Cancellation is checked between reads, so a stalled request can take until the network timeout to stop.
-- The worker verifies size, SHA-256, tensor offsets, shapes, data lengths and model type before publishing a digest-based filename. It never executes model scripts or replaces an existing file. The app records the resulting path together with its source details. A digest confirms agreement with the provider's metadata. Model quality, suitability and creator identity require independent judgment.
+- New downloads use the model name, version and first 12 characters of the file hash, for example `Nova Anime AM - v9.0 2B [1e8fe34b9c7b].safetensors`. BNO shortens long names and removes characters that cause problems on Windows. Earlier `bns-…` files stay in place so saved projects continue to work. If a listing changes names, BNO can reuse a matching file in the same directory after verifying its full hash.
+- The worker verifies size, SHA-256, tensor offsets, shapes, data lengths and model type before publishing or reusing a file. It never executes model scripts or replaces an existing file. The app records the resulting path together with its source details. A digest confirms agreement with the provider's metadata. Model quality, suitability and creator identity require independent judgment.
 - Import a file or a folder in place. Existing subfolders need no renaming. A folder scan skips nested links, incomplete downloads and unsupported files. It validates SafeTensor headers and checks the fixed header of local GGUF v2/v3 files. Full GGUF interpretation is delegated to the renderer. A scan groups possible duplicate files by size, then three small byte windows, and confirms matches by hashing the full contents. Unrelated weights avoid this last pass. Files imported in separate scans can remain distinct until their containing folder is scanned together.
 - Family labels are hints. Unknown and closely related variants return uncertain compatibility. Support for a model also depends on the selected engine and its auxiliary weights.
 

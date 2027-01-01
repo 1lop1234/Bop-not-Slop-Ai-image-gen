@@ -1,4 +1,4 @@
-BOP NOT SLOP    /    Version 0.3.0
+BOP NOT SLOP    /    Version 0.3.1
 
 Open BopNotSlop.exe. BNO prepares the image engine in the background.
 Watch progress or cancel in Queue. Choose another engine in Setup.
@@ -16,10 +16,14 @@ For a first image
    BNO indexes your files in place. Skip anytime and reopen from Setup.
    For a small draft model, choose Try the starter model and review SDXS.
 3. Open Create, describe a scene and choose Generate. For SDXS use
-   512 pixels, one step and CFG 1.
+   512 pixels, one step and CFG 1. For a split Anima model, choose
+   Set up Anima under Base model to add missing files.
 4. Select words in your prompt and open Variations. Type one replacement
    per line, check the preview, then generate. History keeps the original.
    Select a favorite or compare two images with the slider.
+
+In Library, choose Use in Create on a base model or LoRA.
+Delete lets you keep the file or move it to the system trash.
 
 For a LoRA
 

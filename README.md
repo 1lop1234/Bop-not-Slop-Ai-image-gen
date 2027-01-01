@@ -1,12 +1,21 @@
 # Bop Not Slop
 
-A Rust desktop studio for finding models, making images and training LoRAs. **Version 0.3.0**. Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
+A Rust desktop studio for finding models, making images and training LoRAs. **Version 0.3.1**. Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
 
 **[Download BopNotSlop.exe for Windows x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop.exe)** · [Linux x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop-Linux-x64) · [Release notes](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/latest)
 
 ![Discover in BNO 0.2.0 before the online listings load](docs/discover.png)
 
-## What’s new in 0.3.0
+## What’s new in 0.3.1
+
+- **[Set up Anima](docs/GENERATION.md#anima-setup)** appears in Create when a supported split Anima model needs a text encoder or VAE. BNO looks for verified files first. You choose whether to download any missing files.
+- **Library** now offers **Use in Create** directly on cards and list rows. **Delete** opens a confirmation where you can keep the file or move it to the system trash.
+- **New model downloads** use the model name, version and a short identifier. Existing files keep their paths, including those used by saved projects.
+- **Queue** shows the specific model part the renderer could not load when the engine provides that detail.
+
+On 0.3.0, choose **Setup → Check now → Update and restart**.
+
+## Features introduced in 0.3.0
 
 BNO shows **Welcome to BNO** once for new and existing workspaces. New workspaces start in Create. Existing workspaces keep their saved page and settings. Use **Setup → Reopen welcome** to bring the card back.
 

@@ -122,12 +122,13 @@ pub(super) fn loading(ui: &mut Ui, col: Color32, reduced: bool) {
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(super) enum Action {
     Open,
     Favorite,
     Add,
     Queue,
     Use,
+    Delete,
 }
 
 fn clipped_title(p: &Painter, at: Pos2, width: f32, name: &str) {
@@ -149,7 +150,13 @@ impl Studio {
     ) {
         let spacing = ui.spacing().item_spacing.y;
         let w = (ui.available_width() + GAP - 8.) / (cols as f32) - GAP;
-        let h = (w * 0.86).clamp(155., 244.) + FOOT;
+        let h = (w * 0.86).clamp(155., 244.)
+            + FOOT
+            + if self.s.page == Page::Library {
+                34.
+            } else {
+                0.
+            };
         let mut scroll = ScrollArea::vertical()
             .auto_shrink(false)
             .id_salt(("bno-grid", self.s.page == Page::Library));
@@ -209,16 +216,115 @@ impl Studio {
             },
         );
         if let Some((event, m)) = action {
-            self.s.selected = m.id().to_owned();
-            match event {
-                Action::Open => {
-                    self.right = true;
-                }
-                Action::Favorite => self.favorite(m.id()),
-                Action::Queue => self.s.page = Page::Queue,
-                Action::Add => self.add_model(&m),
-                Action::Use => self.use_model(&m),
-            }
+            self.act_on_model(event, &m);
+        }
+    }
+
+    pub(super) fn act_on_model(&mut self, event: Action, m: &Model) {
+        self.s.selected = m.id().to_owned();
+        match event {
+            Action::Open => self.right = true,
+            Action::Favorite => self.favorite(m.id()),
+            Action::Queue => self.s.page = Page::Queue,
+            Action::Add => self.add_model(m),
+            Action::Use => self.use_model(m),
+            Action::Delete => self.request_model_removal(m),
+        }
+    }
+
+    // Grid and list share the same hit targets, independent of the details
+    // click area. On narrow cards only the trash button loses its caption.
+    pub(super) fn library_buttons(&self, ui: &Ui, m: &Model, row: Rect) -> Option<Action> {
+        let p = ui.painter();
+        let id = ui.id().with(("library-buttons", m.id()));
+        let component = m.kind == Kind::Other;
+        let review = m.kind == Kind::Lora
+            && self
+                .current_checkpoint()
+                .is_some_and(|base| self.needs_lora_review(m, base));
+        let caption = if component {
+            "Details"
+        } else {
+            "Use in Create"
+        };
+        let tip = if component {
+            "Inspect this component"
+        } else if review {
+            "Different base. Review the pairing in Create before generating."
+        } else if m.kind == Kind::Lora {
+            "Add this LoRA to the stack in Create"
+        } else {
+            "Select this base model in Create"
+        };
+        let del_width = if row.width() >= 174. { 69. } else { 32. };
+        let delete = Rect::from_min_size(
+            row.right_top() - vec2(del_width, 0.),
+            vec2(del_width, row.height()),
+        );
+        let apply = Rect::from_min_max(row.min, delete.left_bottom() - vec2(6., 0.));
+        let select = ui
+            .interact(apply, id.with("use"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        select.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, caption));
+        let col = if review {
+            Color32::from_rgb(255, 196, 107)
+        } else {
+            accent(self.s.view.theme)
+        };
+        let hot = select.hovered() || select.has_focus();
+        p.rect_filled(apply, 8, if hot { col } else { col.gamma_multiply(0.17) });
+        let ink = if hot { PANEL } else { col };
+        let text = p.layout_no_wrap(caption.into(), strong(13.), ink);
+        let offset = if apply.width() > text.size().x + 29. {
+            10.
+        } else {
+            0.
+        };
+        let origin = apply.center() - text.size() / 2. + vec2(offset, 0.);
+        if offset > 0. {
+            let icon = if component {
+                Icon::Info
+            } else if review {
+                Icon::Warning
+            } else {
+                Icon::Spark
+            };
+            icon.paint(p, pos2(origin.x - 13., apply.center().y), 15., ink);
+        }
+        p.with_clip_rect(apply).galley(origin, text, ink);
+        let remove = ui
+            .interact(delete, id.with("delete"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Delete model file · Review before confirming");
+        remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Delete model file"));
+        let danger = if remove.hovered() || remove.has_focus() {
+            Color32::LIGHT_RED
+        } else {
+            MUTED
+        };
+        p.rect_filled(delete, 8, danger.gamma_multiply(0.10));
+        let icon = if del_width > 32. {
+            delete.left_center() + vec2(14., 0.)
+        } else {
+            delete.center()
+        };
+        Icon::Trash.paint(p, icon, 16., danger);
+        if del_width > 32. {
+            p.text(
+                icon + vec2(12., 0.),
+                Align2::LEFT_CENTER,
+                "Delete",
+                strong(12.),
+                danger,
+            );
+        }
+        if remove.clicked() {
+            Some(Action::Delete)
+        } else if select.clicked() {
+            Some(if component { Action::Open } else { Action::Use })
+        } else {
+            None
         }
     }
 
@@ -233,8 +339,10 @@ impl Studio {
     ) -> Option<Action> {
         let id = ui.id().with(("model-card", m.id()));
         let selected = self.right && m.id() == self.s.selected;
+        let local = self.s.page == Page::Library && m.path.is_some();
+        let content = Rect::from_min_max(r.min, r.max - vec2(0., if local { 44. } else { 0. }));
         let main = ui
-            .interact(r, id, Sense::click())
+            .interact(content, id, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         main.widget_info(|| {
             WidgetInfo::labeled(
@@ -250,7 +358,7 @@ impl Studio {
         let mut action = main.clicked().then_some(Action::Open);
         let col = accent(self.s.view.theme);
         let p = ui.painter();
-        let image = Rect::from_min_max(r.min, r.max - vec2(0., FOOT));
+        let image = Rect::from_min_max(content.min, content.max - vec2(0., FOOT));
         let hot = main.hovered() || main.has_focus();
         p.rect_filled(
             r,
@@ -337,7 +445,7 @@ impl Studio {
         {
             action = Some(Action::Favorite);
         }
-        let base = r.left_bottom() + vec2(13., -61.);
+        let base = content.left_bottom() + vec2(13., -61.);
         clipped_title(p, base, r.width() - 26., &m.name);
         let subtitle = base + vec2(0., 35.);
         let src = source(&m.source);
@@ -377,59 +485,67 @@ impl Studio {
                 MUTED,
             );
         }
-        let installed = m.path.is_some();
-        let pending = self.pending_model(m);
-        let linked = self.s.discovery.library.contains(m.id());
-        let (icon, label, event) = if installed {
-            let mismatch = m.kind == Kind::Lora
-                && self
-                    .models
-                    .iter()
-                    .find(|b| b.path.as_ref() == Some(&self.s.gen_settings.model))
-                    .is_some_and(|b| m.compatible(b) == Some(false));
-            if m.kind == Kind::Other {
-                (Icon::Warning, "Inspect component", Action::Open)
-            } else if mismatch {
-                (Icon::Warning, "Review pairing in Create", Action::Use)
+        if local {
+            let buttons = Rect::from_min_max(
+                r.left_bottom() + vec2(10., -42.),
+                r.right_bottom() - vec2(10., 10.),
+            );
+            action = self.library_buttons(ui, m, buttons).or(action);
+        } else {
+            let installed = m.path.is_some();
+            let pending = self.pending_model(m);
+            let linked = self.s.discovery.library.contains(m.id());
+            let (icon, label, event) = if installed {
+                let mismatch = m.kind == Kind::Lora
+                    && self
+                        .models
+                        .iter()
+                        .find(|b| b.path.as_ref() == Some(&self.s.gen_settings.model))
+                        .is_some_and(|b| m.compatible(b) == Some(false));
+                if m.kind == Kind::Other {
+                    (Icon::Warning, "Inspect component", Action::Open)
+                } else if mismatch {
+                    (Icon::Warning, "Review pairing in Create", Action::Use)
+                } else {
+                    (Icon::Check, "Use in Create", Action::Use)
+                }
+            } else if pending {
+                (Icon::Busy, "Open queue", Action::Queue)
+            } else if m.installable() {
+                (Icon::Download, "Review and install", Action::Open)
+            } else if linked {
+                (Icon::Stack, "Listing saved · Link a file", Action::Open)
             } else {
-                (Icon::Check, "Use in Create", Action::Use)
+                (Icon::Add, "Add listing to Library", Action::Add)
+            };
+            let center = r.right_bottom() - vec2(27., 26.);
+            let add = ui
+                .interact(
+                    Rect::from_center_size(center, Vec2::splat(32.)),
+                    id.with("add"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            let ink = if installed {
+                Color32::from_rgb(113, 226, 184)
+            } else {
+                col
+            };
+            let hovered = add.hovered() || add.has_focus();
+            p.rect_filled(
+                Rect::from_center_size(center, Vec2::splat(30.)),
+                10,
+                if hovered {
+                    ink
+                } else {
+                    ink.gamma_multiply(0.14)
+                },
+            );
+            icon.paint(p, center, 17., if hovered { PANEL } else { ink });
+            if add.on_hover_text(label).clicked() {
+                action = Some(event);
             }
-        } else if pending {
-            (Icon::Busy, "Open queue", Action::Queue)
-        } else if m.installable() {
-            (Icon::Download, "Review and install", Action::Open)
-        } else if linked {
-            (Icon::Stack, "Listing saved · Link a file", Action::Open)
-        } else {
-            (Icon::Add, "Add listing to Library", Action::Add)
-        };
-        let center = r.right_bottom() - vec2(27., 26.);
-        let add = ui
-            .interact(
-                Rect::from_center_size(center, Vec2::splat(32.)),
-                id.with("add"),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-        let ink = if installed {
-            Color32::from_rgb(113, 226, 184)
-        } else {
-            col
-        };
-        let hovered = add.hovered() || add.has_focus();
-        p.rect_filled(
-            Rect::from_center_size(center, Vec2::splat(30.)),
-            10,
-            if hovered {
-                ink
-            } else {
-                ink.gamma_multiply(0.14)
-            },
-        );
-        icon.paint(p, center, 17., if hovered { PANEL } else { ink });
-        if add.on_hover_text(label).clicked() {
-            action = Some(event);
         }
         p.rect_stroke(
             r,
@@ -449,5 +565,75 @@ impl Studio {
             ));
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_card_click_targets_select_review_and_delete_separately() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx, tmp.path().into(), std::time::Instant::now())?;
+        let mut model = Model::default();
+        model.name = "Ink".into();
+        model.kind = Kind::Checkpoint;
+        model.family = "Anima".into();
+        model.path = Some(tmp.path().join("Ink.safetensors"));
+        app.models.push(model.clone());
+        let card = Rect::from_min_size(pos2(15., 15.), vec2(199., 268.));
+        let frame = |app: &Studio, m: &Model, pos: Option<Pos2>| {
+            let mut input = RawInput::default();
+            if let Some(pos) = pos {
+                input.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let mut action = None;
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    action = app.model_card(ui, m, card, None, false, 1);
+                });
+            });
+            action
+        };
+        for _ in 0..2 {
+            app.s.page = Page::Library;
+            frame(&app, &model, None);
+            assert!(matches!(
+                frame(&app, &model, Some(card.center())),
+                Some(Action::Open)
+            ));
+            assert!(matches!(
+                frame(&app, &model, Some(card.right_bottom() - vec2(38., 26.))),
+                Some(Action::Delete)
+            ));
+            let action = frame(&app, &model, Some(card.left_bottom() + vec2(60., -26.))).unwrap();
+            assert!(matches!(action, Action::Use));
+            app.act_on_model(action, &model);
+            assert!(app.s.page == Page::Create);
+            if model.kind == Kind::Lora {
+                assert_eq!(
+                    app.s.gen_settings.loras[0].path,
+                    *model.path.as_ref().unwrap()
+                );
+                assert!(app.needs_lora_review(&model, &app.models[0]));
+            } else {
+                assert_eq!(app.s.gen_settings.model, *model.path.as_ref().unwrap());
+                model.kind = Kind::Lora;
+                model.family = "SDXL 1.0".into();
+                model.path = Some(tmp.path().join("Ink-style.safetensors"));
+                app.models.push(model.clone());
+            }
+        }
+        Ok(())
     }
 }

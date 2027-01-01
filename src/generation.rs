@@ -1,5 +1,6 @@
 //! Rust adapter for stable-diffusion.cpp. Every run owns a private working
 //! directory and is committed only after the output has been decoded.
+pub mod anima;
 mod character;
 pub use character::Character;
 mod detection;
@@ -20,8 +21,8 @@ use std::{
 use tempfile::{TempDir, TempPath};
 
 pub use installer::{
-    Engine, Starter, canny_weight, character_weight, engines, esrgan_weight, install_engine,
-    install_weight, lcm_weight, lcm_weights, starter_weights,
+    Engine, Starter, anima_weights, canny_weight, character_weight, engines, esrgan_weight,
+    install_engine, install_weight, lcm_weight, lcm_weights, starter_weights,
 };
 pub const RELEASE: &str = "master-1352-400a530";
 pub const SAMPLERS: &[&str] = &[

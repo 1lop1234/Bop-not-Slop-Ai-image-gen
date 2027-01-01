@@ -16,7 +16,8 @@ impl Drop for Transfer {
 
 impl Studio {
     fn busy_for_update(&self) -> bool {
-        Arc::strong_count(&self.dialogs) > 1
+        self.removal.is_some()
+            || Arc::strong_count(&self.dialogs) > 1
             || self.browse.is_some()
             || self.variations.is_some()
             || self.index.busy

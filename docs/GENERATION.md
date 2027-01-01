@@ -71,6 +71,14 @@ Vulkan requires a compatible graphics driver. Choosing an explicit backend requi
 
 Use SafeTensors or GGUF files. Do not rename arbitrary files to these extensions. The standard SD workflow expects a [full checkpoint](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/docs/models/sd.md). Some newer architectures use a separate diffusion model with matching VAE and text encoder files. The slots available to the adapter are CLIP-L, CLIP-G, T5-XXL and LLM. Use a complete file for checkpoints instead of a directory of raw Diffusers files. In particular, the tested SD 1.5 standalone Diffusers UNet was rejected by this renderer. Verify each model combination before relying on it.
 
+### Anima setup
+
+Select the base in **Create**. For a supported Anima SafeTensors file such as Nova Anime AM, BNO checks the model header for the text encoder and VAE. A complete model needs no setup. For a split model, **Set up Anima** lists the missing download size. Hover for the list of files and review [the source and terms](https://huggingface.co/circlestone-labs/Anima/tree/1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101) before clicking. Queue shows progress and lets you cancel. Once the files are ready, generate or retry the failed job.
+
+BNO checks its models folder, the folder beside the base, and sibling `text_encoders` and `vae` folders. It reuses matching files after verifying their size and SHA-256. The [renderer guide](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/docs/models/anima.md) specifies Qwen 3 0.6B Base for text and the Qwen Image VAE for decoding. Both files together are 1.45 GB.
+
+You can choose your own files in **Create → Performance → Separate weights**. Use **LLM** for `qwen_3_06b_base.safetensors` and **VAE** for `qwen_image_vae.safetensors`. Your selections take priority. BNO attaches automatic choices only to the current render. GGUF and other model families retain their manual setup. For the first test, leave the LoRA stack empty. An SDXL LoRA may have no effect on Anima.
+
 ### Performance choices
 
 * **Memory mapping** lets the OS page weights on demand. Keep models on a local SSD when possible. The engine chooses attention implementations, automatically fits weights to available memory and batches classifier-free guidance where supported. [Device and memory controls](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/docs/guides/backend.md)

@@ -2,6 +2,14 @@
 
 These results are from a shared Debian 13 x64 environment with a four CPU quota and 16 GiB memory limit. Other compiles and inference jobs ran concurrently. Times can vary substantially. The test machine had no GPU available for native performance measurements.
 
+## Version 0.3.1
+
+On Linux x64 with Rust 1.95.0, all 215 default release tests passed. Formatting, strict Linux and Windows GNU target Clippy, both optimized builds, desktop artifact verification and the two-entry checksum check passed. The Windows build is unsigned and cross compiled. The Windows Recycle Bin and GPU rendering still need hardware testing.
+
+- The pinned CPU engine reproduced the missing encoder error with the published Nova Anime AM v7 and v9 tensor headers. A full v9 render with the official Qwen files succeeded. A separate test through BNO loaded those files automatically and verified a nonuniform 256 × 256 result. Neither run used LoRAs. Run the optional `render_anima_with_automatic_files` test with `BOP_SD_CLI` and `BNO_ANIMA` pointing to the executable and split checkpoint. Place the official companion files beside the checkpoint.
+- The release tests exercised Library card actions, changed files, queued jobs, failed moves, listing removal and reopening, SHA-256 verification, readable names, duplicate titles, legacy paths and interrupted transfers. An isolated Linux desktop trash test verified the moved file contents and its untouched neighbor.
+- Optional release checks passed for first launch and offline reopening, a live catalog LoRA download, an SDXS render with two variations and reopening the saved result, and 28 headless screens at two sizes.
+
 ## Version 0.3.0
 
 The release build passed formatting, strict Clippy and 200 default release tests with the locked Rust 1.95.0 toolchain. Eight optional checks covered first launch and offline reopening with verified components, live recommendations, four catalog feeds, Tensor version details, a live search, installing a small LoRA, rendering an original with two variations on CPU and capturing the interface at two sizes. The x64 Linux executable and Windows GUI executable passed the artifact checks and the two-entry SHA-256 manifest matched both files. Windows was cross compiled and is unsigned. Native Windows and GPU behavior remain unverified.

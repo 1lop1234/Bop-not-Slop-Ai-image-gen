@@ -462,11 +462,59 @@ pub fn character_weight() -> Starter {
     }
 }
 
+pub fn anima_weights() -> [Starter; 2] {
+    let repository = "circlestone-labs/Anima";
+    let revision = "1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101";
+    [
+        (
+            "Anima · Qwen 3 0.6B Base",
+            Package {
+                name: "qwen_3_06b_base.safetensors",
+                size: 1_192_135_096,
+                sha256: "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba",
+            },
+        ),
+        (
+            "Anima · Qwen Image VAE",
+            Package {
+                name: "qwen_image_vae.safetensors",
+                size: 253_806_246,
+                sha256: "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+            },
+        ),
+    ]
+    .map(|(name, file)| Starter {
+        name: name.into(),
+        bytes: file.size,
+        license: "Source & terms".into(),
+        source: format!("https://huggingface.co/{repository}/tree/{revision}"),
+        repository,
+        revision,
+        file,
+    })
+}
+
 impl Starter {
+    pub(super) fn filename(&self) -> &'static str {
+        self.file.name
+    }
+
+    pub(super) fn digest(&self) -> &'static str {
+        self.file.sha256
+    }
+
     fn download_url(&self) -> String {
         let remote = match self.repository {
             repo if repo.starts_with("latent-consistency/") => {
                 "pytorch_lora_weights.safetensors".into()
+            }
+            "circlestone-labs/Anima" => {
+                let folder = if self.file.name == "qwen_image_vae.safetensors" {
+                    "vae"
+                } else {
+                    "text_encoders"
+                };
+                format!("split_files/{folder}/{}", self.file.name)
             }
             "h94/IP-Adapter" => format!("sdxl_models/{}", self.file.name),
             _ => self.file.name.into(),
@@ -518,7 +566,10 @@ pub fn install_weight(
     download(response, tmp.as_file_mut(), file, cancel, notify)?;
     tmp.as_file().sync_all()?;
     active(cancel)?;
-    tmp.persist_noclobber(&path)?;
+    let installed = tmp.persist_noclobber(&path)?;
+    if starter.repository == "circlestone-labs/Anima" {
+        super::anima::installed(&path, &installed, file.sha256);
+    }
     Ok(path)
 }
 
@@ -529,6 +580,14 @@ mod tests {
 
     #[test]
     fn nested_model_assets_stay_in_the_selected_folder() {
+        for (asset, folder) in anima_weights().into_iter().zip(["text_encoders", "vae"]) {
+            assert!(!asset.file.name.contains('/'));
+            assert!(
+                asset
+                    .download_url()
+                    .ends_with(&format!("/split_files/{folder}/{}", asset.file.name))
+            );
+        }
         let adapter = character_weight();
         assert!(!adapter.file.name.contains(['/', '\\']));
         assert_eq!(

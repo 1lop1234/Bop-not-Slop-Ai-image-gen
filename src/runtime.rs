@@ -265,7 +265,10 @@ pub fn render(
     cancel: &AtomicBool,
     report: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
-    generation::render(g, renderer, engines, output, cancel, report)
+    // Resolve at execution, including retries, Live Canvas and benchmarks.
+    // Keep automatic slots out of editable settings and other checkpoints.
+    let ready = generation::anima::resolve(g, engines.parent().unwrap_or(engines), cancel)?;
+    generation::render(&ready, renderer, engines, output, cancel, report)
 }
 
 fn execute(
@@ -298,6 +301,7 @@ fn execute(
             let starter = generation::starter_weights()
                 .into_iter()
                 .chain(generation::lcm_weights())
+                .chain(generation::anima_weights())
                 .chain([
                     generation::esrgan_weight(),
                     generation::canny_weight(),
@@ -431,6 +435,48 @@ pub fn hidden(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+// sd.cpp reports the actual failing tensor before model_runtime.cpp
+// emits its generic failure. Keep one actionable line and one bounded detail.
+fn model_error(line: &str, lower: &str) -> Option<String> {
+    let message = lower.trim_start().strip_prefix("[e] ")?;
+    if message.starts_with("model metadata validation failed") {
+        return Some(
+            "The engine couldn't load the model. Check the base and any Separate weights.".into(),
+        );
+    }
+    let shape = message.contains("wrong shape in model metadata")
+        || message.contains("incompatible tensor part")
+        || message.contains("invalid tensor part");
+    if !shape
+        && !message.contains("not in model metadata")
+        && !message.contains("missing from model metadata")
+    {
+        return None;
+    }
+    let help = if message.contains("text_encoders.llm.") {
+        "Check the text encoder in Create → Separate weights → LLM."
+    } else if message.starts_with("conditioner ") {
+        "Check the text encoder for this model in Create → Separate weights."
+    } else if message.starts_with("vae ") || message.contains("first_stage_model.") {
+        "Check the VAE for this model in Create → Separate weights."
+    } else {
+        "Check the selected base model and its required files."
+    };
+    let reason = if shape {
+        "Model dimensions don't match."
+    } else {
+        "A required model part is missing."
+    };
+    let detail: String = line
+        .trim()
+        .split(" --- ")
+        .next()?
+        .chars()
+        .take(320)
+        .collect();
+    Some(format!("{reason} {help}\n{detail}"))
+}
+
 pub fn run(
     cmd: &mut Command,
     cancel: &AtomicBool,
@@ -451,6 +497,8 @@ pub fn run(
     reader(child.stderr.take().unwrap(), tx);
     let mut error = String::new();
     let mut last = String::new();
+    let mut model_issue = None;
+    let mut out_of_memory = false;
     let mut exit = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -471,9 +519,18 @@ pub fn run(
                     || s.contains("alloc failed")
                     || s.contains("cuda_error_out_of_memory")
                 {
-                    error="Out of memory. Try a smaller size, enable memory saving, or reduce training rank.".into();
-                } else if error.is_empty() && (s.contains("error") || s.contains("failed")) {
-                    error = line.chars().take(320).collect();
+                    out_of_memory = true;
+                } else {
+                    if model_issue.is_none() {
+                        model_issue = model_error(&line, &s);
+                    }
+                    if error.is_empty()
+                        && (s.trim_start().starts_with("[e] ")
+                            || s.contains("error")
+                            || s.contains("failed"))
+                    {
+                        error = line.chars().take(320).collect();
+                    }
                 }
                 last = line.chars().take(320).collect();
             }
@@ -488,17 +545,64 @@ pub fn run(
         }
     }
     let status = exit.context("Engine did not report an exit status")?;
-    ensure!(
-        status.success(),
-        "Engine stopped ({status}). {}",
-        if error.is_empty() { last } else { error }
-    );
+    if !status.success() {
+        if out_of_memory {
+            bail!(
+                "Out of memory. Try a smaller size, enable memory saving, or reduce training rank."
+            );
+        }
+        if let Some(issue) = model_issue {
+            bail!("{issue}");
+        }
+        bail!(
+            "Engine stopped ({status}). {}",
+            if error.is_empty() { last } else { error }
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_diagnostics_name_the_failing_component() {
+        for (line, expected) in [
+            (
+                "[E] VAE tensor 'first_stage_model.decoder.conv_in.weight' not in model metadata",
+                "VAE",
+            ),
+            (
+                "[E] Conditioner model tensor 'text_encoders.llm.model.norm.weight' not in model metadata",
+                "LLM",
+            ),
+            (
+                "[E] Diffusion model tensor 'a' has wrong shape in model metadata: got [1], expected [2]",
+                "dimensions",
+            ),
+        ] {
+            let note = model_error(line, &line.to_ascii_lowercase()).unwrap();
+            assert!(note.lines().next().unwrap().contains(expected));
+            assert!(note.ends_with(line));
+        }
+        assert!(model_error("[I] ok", "[i] ok").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_tensor_error_survives_the_engine_summary_and_oom_has_priority() {
+        for (extra, expected) in [("", "VAE"), ("out of memory", "Out of memory")] {
+            let error = run(
+                Command::new("sh").args(["-c", "echo \"[E] VAE tensor 'first_stage_model.decoder' not in model metadata --- residency.cpp:910\"; echo '[E] model metadata validation failed --- model_runtime.cpp:504'; echo \"$1\"; exit 1", "fixture", extra]),
+                &AtomicBool::new(false), |_| None, &mut |_, _| {}
+            ).unwrap_err().to_string();
+            assert!(
+                error.contains(expected) && !error.contains("model_runtime"),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn training_estimates_skip_startup_and_previously_completed_steps() {
         let mut clock = StepClock::default();

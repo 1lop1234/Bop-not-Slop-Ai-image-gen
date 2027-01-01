@@ -5,7 +5,9 @@ pub(crate) use files::Slot;
 mod offer;
 mod previews;
 mod recovery;
+mod removal;
 mod starter;
+mod trash;
 mod updater;
 mod welcome;
 use crate::{
@@ -109,6 +111,7 @@ pub enum Pick {
 }
 
 pub enum Msg {
+    ModelTrashed(Result<()>),
     UpdateChecked(Result<String>),
     Recipe(Box<Recipe>),
     ImageRecipe(Option<PathBuf>, Box<bop_not_slop::recipe::png::Imported>),
@@ -205,6 +208,7 @@ pub struct Studio {
     pub(crate) save_to_pictures: bool,
     pub(crate) dialogs: std::sync::Arc<()>,
     transfer: Option<updater::Transfer>,
+    removal: Option<removal::Removal>,
 }
 
 pub fn decode(path: Option<PathBuf>, remote: Option<Model>, bound: u32) -> Result<ColorImage> {
@@ -321,6 +325,7 @@ impl Studio {
             save_to_pictures: false,
             dialogs: Default::default(),
             transfer: None,
+            removal: None,
         };
         app.welcome.fresh = fresh;
         app.load_index();
@@ -693,6 +698,7 @@ impl Studio {
     }
     pub(crate) fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::ModelTrashed(result) => self.finish_removal(result),
             Msg::Browse(what) => self.start_browse(what),
             Msg::Entries(id, entries) => self.receive_entries(id, entries),
             Msg::Exported(path) => {
@@ -1045,6 +1051,9 @@ impl Studio {
                                         g.model = c.output;
                                         g.sdxs_defaults();
                                     }
+                                } else if name.starts_with("Anima · ") {
+                                    self.recheck(Slot::Model);
+                                    note = format!("{name} verified. BNO will use it for split Anima models.");
                                 } else if name.starts_with("LCM") {
                                     note = format!("{name} verified. Enable it in Live Canvas.");
                                 } else if name.starts_with("RealESRGAN")
@@ -1119,7 +1128,8 @@ impl Studio {
             }
         }
         self.check_starter_install();
-        if self.active.is_none()
+        if !self.removal.as_ref().is_some_and(|r| r.pending)
+            && self.active.is_none()
             && !self.benchmark.busy()
             && !self.captions.busy()
             && let Some(i) = self.s.jobs.iter().position(|j| j.status == Status::Waiting)
@@ -1155,7 +1165,8 @@ impl Studio {
         self.check_files();
         self.live_tick();
         self.variation_requested = false;
-        if !self.welcome.open
+        if self.removal.is_none()
+            && !self.welcome.open
             && !self.benchmark.is_open()
             && self.transfer.is_none()
             && self.retry_review.is_none()
@@ -1205,7 +1216,7 @@ impl Studio {
             self.dirty.get_or_insert_with(Instant::now);
         }
         let drop = ctx.input(|i| {
-            if self.transfer.is_some() || self.benchmark.busy() {
+            if self.transfer.is_some() || self.removal.is_some() || self.benchmark.busy() {
                 return vec![];
             }
             i.raw
@@ -1442,6 +1453,7 @@ impl Studio {
         self.speed_test_dialog(ctx);
         self.update_dialog(ctx);
         self.browse_dialog(ctx);
+        self.removal_dialog(ctx);
         if self.elapsed == 0. {
             self.elapsed = self.start.elapsed().as_secs_f32() * 1e3;
         }

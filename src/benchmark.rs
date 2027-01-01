@@ -222,6 +222,18 @@ impl Studio {
     pub(crate) fn speed_test_ready(&self) -> bool {
         !self.s.workers.renderer.as_os_str().is_empty()
             && !self.s.gen_settings.model.as_os_str().is_empty()
+            && !self
+                .anima_requirements()
+                .is_some_and(|missing| missing.contains(&true))
+            && (!self
+                .s
+                .gen_settings
+                .model
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+                || self
+                    .checked(crate::app::Slot::Model)
+                    .is_some_and(|c| c.size.is_some()))
             && self.benchmark.parallelism() > 1
             && !self.benchmark.busy()
             && self.active.is_none()

@@ -1,6 +1,7 @@
 //! Background checks for the selected files. The UI never stats an unplugged
 //! drive on a frame and a slow result for an old selection cannot unlock it.
 use super::*;
+use bop_not_slop::generation::anima::Layout;
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 
@@ -21,6 +22,8 @@ pub(crate) struct Checked {
     pub free: Option<u64>,
     modified: Option<SystemTime>,
     reference: bool,
+    layout: Option<Layout>,
+    pub anima_missing: Option<[bool; 2]>,
 }
 
 fn check(
@@ -44,17 +47,23 @@ fn check(
             None
         },
         modified: meta.modified().ok(),
-        reference: false,
+        ..Checked::default()
     };
-    if slot != Slot::Model || !releases.iter().any(|(size, _)| *size == meta.len()) {
+    if slot != Slot::Model {
         return checked;
     }
-    if let Some(old) = previous
+    if let Some(mut old) = previous
         && old.size == checked.size
         && old.modified.is_some()
         && old.modified == checked.modified
     {
-        checked.reference = old.reference;
+        // Companion downloads can finish while the base stays unchanged.
+        old.anima_missing = old.layout.map(|layout| layout.missing(path, root));
+        return old;
+    }
+    checked.layout = Layout::inspect(path);
+    checked.anima_missing = checked.layout.map(|layout| layout.missing(path, root));
+    if !releases.iter().any(|(size, _)| *size == meta.len()) {
         return checked;
     }
     if let Ok(mut file) = fs::File::open(path) {

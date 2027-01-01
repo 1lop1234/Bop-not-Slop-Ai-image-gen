@@ -879,3 +879,109 @@ fn family_hints_include_kohya_and_peft_adapters() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn downloads_show_readable_versions_and_distinguish_identical_titles() -> Result<()> {
+    let tmp = tempdir()?;
+    let cancel = AtomicBool::new(false);
+    let mut paths = Vec::new();
+    for key in ["lora_unet.ink", "lora_unet.pen"] {
+        let data = weights(key);
+        let mut model = fixture(&data);
+        model.name = "水彩 / Ink".into();
+        model.version = "v2.0:XL".into();
+        let installed = install_with(
+            &model,
+            tmp.path(),
+            &cancel,
+            |_, _| {},
+            |_, _| response(&data, None, false),
+        )?;
+        let path = installed.path.unwrap();
+        let expected = format!("水彩 Ink - v2.0 XL [{}].safetensors", &model.sha256[..12]);
+        assert_eq!(path.file_name().unwrap().to_str(), Some(expected.as_str()));
+        assert_eq!(fs::read(&path)?, data);
+        paths.push(path.clone());
+        model.name = "Updated listing".into();
+        model.version = "Another name".into();
+        let same = install_with(
+            &model,
+            tmp.path(),
+            &cancel,
+            |_, _| {},
+            |_, _| panic!("duplicate download"),
+        )?;
+        assert_eq!(same.path, Some(path));
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(installed_entries(tmp.path()).len(), 2);
+    Ok(())
+}
+
+#[test]
+fn unsafe_or_oversized_labels_stay_inside_the_download_folder() -> Result<()> {
+    let data = weights("lora_unet.foo");
+    let cancel = AtomicBool::new(false);
+    for (name, prefix) in [
+        ("../../CON.backup".to_owned(), "_CON.backup"),
+        ("..\\LPT¹.data".into(), "_LPT¹.data"),
+        (" ... | / <> ? *. ".into(), "LoRA"),
+        ("文".repeat(300), "文"),
+    ] {
+        let tmp = tempdir()?;
+        let mut model = fixture(&data);
+        model.name = name;
+        model.version = "../v2:*?\u{202e}<>".repeat(100);
+        let installed = install_with(
+            &model,
+            tmp.path(),
+            &cancel,
+            |_, _| {},
+            |_, _| response(&data, None, false),
+        )?;
+        let path = installed.path.unwrap();
+        assert_eq!(path.parent().unwrap(), tmp.path().canonicalize()?);
+        let filename = path.file_name().unwrap().to_str().unwrap();
+        assert!(filename.starts_with(prefix), "{filename}");
+        assert!(filename.len() <= 160 && !filename.contains(".."));
+        assert!(!filename.contains(['/', '\\', ':', '*', '?', '<', '>', '|', '\u{202e}']));
+    }
+    Ok(())
+}
+
+#[test]
+fn reuse_verified_legacy_files_without_renaming_or_trusting_the_suffix() -> Result<()> {
+    let data = weights("lora_unet.foo");
+    let model = fixture(&data);
+    let tmp = tempdir()?;
+    let dir = tmp.path().canonicalize()?;
+    let cancel = AtomicBool::new(false);
+    let old = dir.join(format!("bns-{}.safetensors", model.sha256));
+    fs::write(&old, &data)?;
+    let existing = || {
+        install_with(
+            &model,
+            &dir,
+            &cancel,
+            |_, _| {},
+            |_, _| panic!("legacy file exists"),
+        )
+    };
+    assert_eq!(existing()?.path.as_ref(), Some(&old));
+    let mut different = data.clone();
+    *different.last_mut().unwrap() ^= 1;
+    fs::write(&old, &different)?;
+    assert!(existing().is_err());
+    let other = dir.join(format!("Other [{}].safetensors", &model.sha256[..12]));
+    fs::rename(&old, &other)?;
+    let installed = install_with(
+        &model,
+        &dir,
+        &cancel,
+        |_, _| {},
+        |_, _| response(&data, None, false),
+    )?;
+    assert_eq!(fs::read(installed.path.unwrap())?, data);
+    assert_eq!(fs::read(other)?, different);
+    Ok(())
+}

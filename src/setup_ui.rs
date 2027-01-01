@@ -13,9 +13,9 @@ use bop_not_slop::{
 use eframe::egui::{collapsing_header::CollapsingState, *};
 use std::path::Path;
 
-const RELEASE: &str = "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.0";
+const RELEASE: &str = "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.1";
 const TRAINER: &str =
-    "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.0/trainer-licenses";
+    "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.1/trainer-licenses";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Item {
