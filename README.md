@@ -1,19 +1,26 @@
 # Bop Not Slop
 
-A Rust desktop studio for finding models, making images and training LoRAs. **Version 0.3.1**. Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
+A Rust desktop studio for finding models, making images and training LoRAs. **Version 0.4.0**. Local generation and small training runs have been exercised on Linux CPU. Windows x64 has been cross compiled. Windows runtime, macOS and GPU behavior still need hardware testing.
 
 **[Download BopNotSlop.exe for Windows x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop.exe)** · [Linux x64](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/BopNotSlop-Linux-x64) · [Release notes](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/latest)
 
 ![Discover in BNO 0.2.0 before the online listings load](docs/discover.png)
 
-## What’s new in 0.3.1
+## What’s new in 0.4.0
+
+- **[ADetailer](docs/GENERATION.md#adetailer)** is in Create under Sampling. Refine faces, hands or people using up to eight ordered passes. Each has its own detector, prompts, mask settings, inpainting options and ControlNet controls. BNO runs this locally with its native engine.
+- **Step previews** show the image taking shape. **Steps** sets the sampling length and **Batch count** queues up to 100 images, one at a time. **Interrupt** stops the current image and cancels the remaining batch.
+- **LoRA recovery** names the adapter when the engine cannot match its weights. Try another checkpoint in Create or retry without the affected LoRA in Queue. Anima adapters using supported Kohya names are translated in a temporary copy.
+- **Uninstall** in Create, Library or Discover offers to keep the file or move it to the system trash.
+
+On 0.3.0 or 0.3.1, choose **Setup → Check now → Update and restart**. Earlier versions need a one-time manual replacement.
+
+## Features introduced in 0.3.1
 
 - **[Set up Anima](docs/GENERATION.md#anima-setup)** appears in Create when a supported split Anima model needs a text encoder or VAE. BNO looks for verified files first. You choose whether to download any missing files.
 - **Library** now offers **Use in Create** directly on cards and list rows. **Delete** opens a confirmation where you can keep the file or move it to the system trash.
 - **New model downloads** use the model name, version and a short identifier. Existing files keep their paths, including those used by saved projects.
 - **Queue** shows the specific model part the renderer could not load when the engine provides that detail.
-
-On 0.3.0, choose **Setup → Check now → Update and restart**.
 
 ## Features introduced in 0.3.0
 
@@ -39,7 +46,7 @@ BNO shows **Welcome to BNO** once for new and existing workspaces. New workspace
 BNO puts the fox, navigation and window controls directly on the background. Drag the open space along the top to move the window. Double click it to maximize or restore. Drag an edge or corner to resize.
 
 - [Discover and Library](docs/CATALOG.md) share tag, creator, availability and compatibility filters. Choose Grid, Galaxy or List for Civitai, Civitai.red, Tensor.Art and TensorHub. Eligible Civitai files install directly. Tensor listings let you save a reference and link a permitted local file.
-- [Create](docs/GENERATION.md) adds Live Canvas, four step LCM previews, ControlNet, regional prompts, high resolution sampling, automatic face or hand detail and upscaling. Import supported BNO and Forge PNG settings or explicitly include a recipe in a PNG.
+- [Create](docs/GENERATION.md) adds Live Canvas, four step LCM previews, ControlNet, regional prompts, high resolution sampling, automatic detail passes and upscaling. Import supported BNO and Forge PNG settings or explicitly include a recipe in a PNG.
 - **Export** in Create or **Export image** in History saves PNG, lossless WebP, adjustable JPEG, TIFF or BMP. Settings are private unless you choose **PNG with settings**.
 - [Train](docs/TRAINING.md) adds four goals, [local captioning](docs/CAPTIONING.md), dataset checks and checkpoint comparisons. Aspect ratios, subject weighting, saved encodings and full optimizer recovery require the [v2 worker](docs/ENGINE.md).
 - BNO snapshots valid settings at launch in `studio.previous.json`. If the saved workspace becomes corrupt, BNO preserves the damaged file and restores the last readable snapshot when available. Interrupted jobs wait for you to retry them. Back up your images and models separately.

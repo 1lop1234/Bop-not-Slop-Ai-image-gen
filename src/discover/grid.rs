@@ -256,7 +256,7 @@ impl Studio {
         } else {
             "Select this base model in Create"
         };
-        let del_width = if row.width() >= 174. { 69. } else { 32. };
+        let del_width = if row.width() >= 168. { 80. } else { 32. };
         let delete = Rect::from_min_size(
             row.right_top() - vec2(del_width, 0.),
             vec2(del_width, row.height()),
@@ -296,8 +296,8 @@ impl Studio {
         let remove = ui
             .interact(delete, id.with("delete"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Delete model file · Review before confirming");
-        remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Delete model file"));
+            .on_hover_text("Uninstall model · Review before confirming");
+        remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Uninstall model"));
         let danger = if remove.hovered() || remove.has_focus() {
             Color32::LIGHT_RED
         } else {
@@ -314,7 +314,7 @@ impl Studio {
             p.text(
                 icon + vec2(12., 0.),
                 Align2::LEFT_CENTER,
-                "Delete",
+                "Uninstall",
                 strong(12.),
                 danger,
             );

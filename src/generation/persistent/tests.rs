@@ -8,14 +8,21 @@ fn rejects_invalid_replies_and_unexpected_libraries() -> Result<()> {
         "rgb 3 sha\na",
         "bogus\n",
         "step 5",
+        "preview 0 5\n",
+        "preview 1025 1\n",
+        "preview 1 2\nabc",
     ] {
         let (tx, rx) = mpsc::sync_channel(1);
         assert!(replies(line.as_bytes(), tx).is_err());
         assert!(rx.try_recv().is_err());
     }
-    let (tx, rx) = mpsc::sync_channel(2);
-    let s = format!("step 1 1\nrgb 3 {:x}\nabc", Sha256::digest(b"abc"));
+    let (tx, rx) = mpsc::sync_channel(3);
+    let s = format!(
+        "preview 1 1\nxyzstep 1 1\nrgb 3 {:x}\nabc",
+        Sha256::digest(b"abc")
+    );
     assert!(replies(s.as_bytes(), tx).is_err()); // EOF after both replies.
+    assert!(matches!(rx.recv()?, Reply::Preview(frame) if frame.as_raw() == b"xyz"));
     assert!(matches!(rx.recv()?, Reply::Step(1, 1)));
     assert!(matches!(rx.recv()?,Reply::Pixels(b) if b==b"abc"));
     let dir = tempfile::tempdir()?;
@@ -61,14 +68,31 @@ fn warm_worker_matches_cli_and_cancels() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let mut pid = None;
     for i in 0..2 {
+        g.steps = if i == 0 { 3 } else { 1 };
         let warm = dir.path().join(format!("warm-{i}.png"));
         let cold = dir.path().join(format!("cold-{i}.png"));
         let prepared = g.prepare(&exe, &warm)?;
         let start = Instant::now();
+        let draft = StepPreviews::default();
+        let mut received = 0;
         ensure!(
-            try_render(&g, &exe, engines, &prepared, &cancel, &mut |_, _| {})?,
+            try_render_preview(
+                &g,
+                &exe,
+                engines,
+                &prepared,
+                &cancel,
+                &mut |_, _| {
+                    if let Some(image) = draft.take() {
+                        assert_eq!(image.dimensions(), (32, 32));
+                        received += 1;
+                    }
+                },
+                (i == 0).then_some(&draft)
+            )?,
             "CLI fallback instead of warm renderer"
         );
+        assert_eq!(received, if i == 0 { 3 } else { 0 });
         prepared.finish()?;
         let elapsed = start.elapsed();
         let current = WORKER.lock().unwrap().as_ref().unwrap().child.id();

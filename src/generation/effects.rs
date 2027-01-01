@@ -1,6 +1,6 @@
 //! Optional final-render stages. Only approved, local model and image paths
 //! reach the command builder. Live Canvas supplies a separate, plain recipe.
-use super::{Generation, detector, image_size, persistent, progress, weight};
+use super::{Generation, StepPreviews, detail, image_size, persistent, progress, weight};
 use crate::runtime::run;
 use anyhow::{Context, Result, ensure};
 use image::{GrayImage, imageops::FilterType};
@@ -12,6 +12,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tempfile::TempPath;
+
+mod canny;
+mod detail_graph;
+mod detail_render;
 
 pub const CONTROL_TYPES: &[&str] = &[
     "openpose", "depth", "scribble", "canny", "normal", "segment", "tile", "repaint",
@@ -42,10 +46,13 @@ pub struct Effects {
     pub control_type: String,
     pub control_strength: f32,
     pub detail: bool,
-    pub detector: Option<PathBuf>,
-    pub detail_prompt: String,
-    pub detail_strength: f32,
-    pub confidence: f32,
+    #[serde(flatten, with = "detail::saved")]
+    pub passes: Vec<super::DetailPass>,
+    pub skip_img2img: bool,
+    pub same_seed: bool,
+    pub save_before: bool,
+    pub save_masks: bool,
+    pub detail_dir: Option<PathBuf>,
     pub upscale: bool,
     pub upscaler: String,
     pub upscaler_model: Option<PathBuf>,
@@ -66,10 +73,12 @@ impl Default for Effects {
             control_type: "canny".into(),
             control_strength: 0.8,
             detail: false,
-            detector: None,
-            detail_prompt: String::new(),
-            detail_strength: 0.38,
-            confidence: 0.3,
+            passes: detail::defaults(),
+            skip_img2img: false,
+            same_seed: false,
+            save_before: false,
+            save_masks: false,
+            detail_dir: None,
             upscale: false,
             upscaler: UPSCALERS[0].to_owned(),
             upscaler_model: None,
@@ -84,7 +93,7 @@ fn supported(family: &str) -> bool {
     )
 }
 
-fn safe_model(path: &Path) -> Result<PathBuf> {
+pub(super) fn safe_model(path: &Path) -> Result<PathBuf> {
     ensure!(
         path.extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("safetensors")),
@@ -178,19 +187,18 @@ impl Effects {
             );
         }
         if self.detail {
-            ensure!(
-                self.detector.is_some(),
-                "Select a face or hand detector first."
-            );
-            ensure!(
-                (0.01..=1.).contains(&self.confidence)
-                    && (0.05..=1.).contains(&self.detail_strength),
-                "Check detector confidence and refinement strength."
-            );
-            ensure!(
-                g.mask.is_none(),
-                "Remove the manual mask before enabling auto detail."
-            );
+            self.validate_detail()?;
+            if let Some(mask) = &g.mask {
+                let dim = image_size(mask)?;
+                ensure!(
+                    dim == (g.width, g.height)
+                        || dim
+                            == image_size(
+                                g.init.as_deref().context("A mask needs a source image")?
+                            )?,
+                    "Mask dimensions must match the source image or the output canvas"
+                );
+            }
         }
         if self.upscale {
             ensure!(
@@ -255,12 +263,32 @@ fn single(
     output: &Path,
     cancel: &AtomicBool,
     report: &mut impl FnMut(u64, u64),
+    previews: Option<&StepPreviews>,
 ) -> Result<()> {
     active(cancel)?;
     let mut prepared = g.prepare(renderer, output)?;
     report(0, g.steps.into());
-    if !persistent::try_render(g, renderer, engines, &prepared, cancel, report)? {
-        run(&mut prepared.command, cancel, progress, report)?;
+    if !persistent::try_render_preview(g, renderer, engines, &prepared, cancel, report, previews)? {
+        if let Some(previews) = previews {
+            let path = prepared.work.path().join("draft.png");
+            prepared.command.args([
+                "--preview",
+                "proj",
+                "--preview-path",
+                "draft.png",
+                "--preview-interval",
+                "1",
+            ]);
+            crate::runtime::run_with_tick(
+                &mut prepared.command,
+                cancel,
+                progress,
+                report,
+                previews.watch(&path),
+            )?;
+        } else {
+            run(&mut prepared.command, cancel, progress, report)?;
+        }
     }
     active(cancel)?;
     // An empty progress range marks the switch from sampling to saving.
@@ -349,15 +377,24 @@ pub fn render(
     cancel: &AtomicBool,
     report: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
+    render_with_previews(g, renderer, engines, output, cancel, report, None)
+}
+
+pub(crate) fn render_with_previews(
+    g: &Generation,
+    renderer: &Path,
+    engines: &Path,
+    output: &Path,
+    cancel: &AtomicBool,
+    report: &mut impl FnMut(u64, u64),
+    previews: Option<&StepPreviews>,
+) -> Result<()> {
     let e = &g.effects;
     active(cancel)?;
     if !e.detail && !e.upscale && !e.regional {
-        return single(g, renderer, engines, output, cancel, report);
+        return single(g, renderer, engines, output, cancel, report, previews);
     }
     g.validate()?;
-    if e.detail {
-        safe_model(e.detector.as_deref().context("Missing detector")?)?;
-    }
     if e.upscale && e.upscaler.starts_with("ESRGAN") {
         safe_model(e.upscaler_model.as_deref().context("Missing ESRGAN")?)?;
     }
@@ -370,7 +407,18 @@ pub fn render(
         .tempdir_in(folder)?;
     let initial = work.path().join("original.png");
     let mut source = initial.clone();
-    single(g, renderer, engines, &initial, cancel, report)?;
+    if e.detail
+        && e.skip_img2img
+        && let Some(init) = &g.init
+    {
+        image_size(init)?;
+        let (w, h) = e.render_size(g);
+        image::open(init)?
+            .resize_exact(w, h, FilterType::Lanczos3)
+            .save(&initial)?;
+    } else {
+        single(g, renderer, engines, &initial, cancel, report, previews)?;
+    }
     active(cancel)?;
     if e.regional {
         let (width, height) = e.render_size(g);
@@ -390,36 +438,21 @@ pub fn render(
                 ..g.clone()
             };
             source = work.path().join(format!("layer-{i}.png"));
-            single(&edit, renderer, engines, &source, cancel, report)?;
+            single(&edit, renderer, engines, &source, cancel, report, previews)?;
         }
     }
+    let mut extras = Vec::new();
     if e.detail {
         persistent::release();
-        let mut detection = detector(
+        let mut runner = detail_render::Runner {
+            g,
             renderer,
-            e.detector.as_deref().context("Missing detector")?,
-            &source,
-            e.confidence,
-        )?;
-        run(&mut detection.command, cancel, |_| None, report)?;
-        let regions = detection.finish()?;
-        if !regions.is_empty() {
-            let (width, height) = e.render_size(g);
-            let mask = work.path().join("regions.png");
-            feather(width, height, &regions)?.save(&mask)?;
-            let mut edit = g.clone();
-            edit.effects = Effects::default();
-            edit.init = Some(source.clone());
-            edit.mask = Some(mask);
-            edit.width = width;
-            edit.height = height;
-            edit.strength = e.detail_strength;
-            if !e.detail_prompt.trim().is_empty() {
-                edit.prompt.clone_from(&e.detail_prompt);
-            }
-            source = work.path().join("details.png");
-            single(&edit, renderer, engines, &source, cancel, report)?;
-        }
+            cancel,
+            report,
+            previews,
+            folder: work.path(),
+        };
+        source = runner.refine(&source, &mut extras)?;
     }
     if e.upscale {
         let final_path = work.path().join("upscaled.png");
@@ -427,6 +460,7 @@ pub fn render(
         source = final_path;
     }
     active(cancel)?;
+    detail_render::save_extras(&output, e, extras, cancel)?;
     if source != initial {
         TempPath::try_from_path(initial)?
             .persist_noclobber(output.with_extension("original.png"))
@@ -570,8 +604,11 @@ mod tests {
         assert!(g.validate().is_err());
         g.effects.hires = false;
         g.effects.detail = true;
-        g.effects.detector = Some(g.model.clone());
-        g.effects.detail_prompt = "<lora:secret>".into();
+        g.effects.passes[0].detector = Some(g.model.clone());
+        g.effects.passes[0].prompt = "<lora:secret>".into();
+        assert!(g.validate().is_err());
+        g.effects.passes[0].prompt.clear();
+        g.effects.passes[0].negative = "<lora:secret>".into();
         assert!(g.validate().is_err());
         Ok(())
     }
@@ -590,12 +627,12 @@ mod tests {
         g.effects.detail = true;
         g.init = Some("source.png".into());
         g.mask = Some("mask.png".into());
-        g.effects.detector = Some(g.model.clone());
+        g.effects.passes[0].detector = Some(g.model.clone());
         assert!(g.validate().is_err());
         g.mask = None;
         g.validate()?;
         assert!(g.effects.check_family("SDXS").is_err());
-        g.effects.confidence = 0.;
+        g.effects.passes[0].confidence = 0.;
         assert!(g.validate().is_err());
         Ok(())
     }
@@ -664,17 +701,21 @@ mod tests {
             ..Default::default()
         };
         g.effects.detail = true;
-        g.effects.detector = Some(std::env::var("BOP_DETECTOR")?.into());
-        g.effects.confidence = 0.08;
+        g.effects.passes[0].detector = Some(std::env::var("BOP_DETECTOR")?.into());
+        g.effects.passes[0].confidence = 0.08;
+        g.effects.passes[0].negative = "blurry".into();
         let output = dir.path().join("output.png");
-        render(
+        let previews = StepPreviews::default();
+        render_with_previews(
             &g,
             &cli,
             dir.path(),
             &output,
             &AtomicBool::new(false),
             &mut |_, _| {},
+            Some(&previews),
         )?;
+        assert!(previews.take().is_some());
         let before = image::open(output.with_extension("original.png"))?.into_rgb8();
         let after = image::open(output)?.into_rgb8();
         assert_eq!(before.dimensions(), (256, 256));

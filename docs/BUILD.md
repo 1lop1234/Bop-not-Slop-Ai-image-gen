@@ -40,5 +40,5 @@ The verifier checks x64 ELF executable segments and the x64 Windows GUI subsyste
 To attach the verified pair manually to a matching release, replace the example tag with the intended version and run the following from a trusted checkout.
 
 ```sh
-gh release upload v0.3.1 dist/desktop/BopNotSlop.exe dist/desktop/BopNotSlop-Linux-x64 dist/desktop/SHA256SUMS.txt
+gh release upload v0.4.0 dist/desktop/BopNotSlop.exe dist/desktop/BopNotSlop-Linux-x64 dist/desktop/SHA256SUMS.txt
 ```

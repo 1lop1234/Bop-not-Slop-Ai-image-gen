@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 use bop_not_slop::{
     catalog::{self, Kind, Model},
     export::Format,
-    generation::{Generation, Lora},
+    generation::{DetailSlot, Generation, Lora},
     recipe::Recipe,
     runtime::*,
     training::{self, Dataset, Training},
@@ -53,6 +53,7 @@ pub enum Page {
 pub struct State {
     pub starred_images: HashSet<u64>,
     pub advanced_sampling: bool,
+    pub hide_step_previews: bool,
     pub wipe_compare: bool,
     pub model_root: Option<PathBuf>,
     pub page: Page,
@@ -75,6 +76,7 @@ pub struct State {
     pub compare: Option<u64>,
     pub parent: Option<u64>,
     pub detector: Option<PathBuf>,
+    pub(crate) detector_folders: crate::studio::detector_folders::Folders,
     pub snapshot: Option<Generation>,
 }
 
@@ -97,11 +99,12 @@ pub enum Pick {
     T5,
     Llm,
     Detector,
+    DetectorFolder,
     CharacterProfile(PathBuf),
     CharacterAdapter(PathBuf),
     ControlModel(String),
     ControlImage,
-    DetailModel,
+    DetailFile(usize, DetailSlot),
     Upscaler,
     Export(PathBuf, Format),
     TaggedPng(PathBuf, Box<Recipe>),
@@ -132,6 +135,7 @@ pub enum Msg {
     SampleReview(Vec<(u64, String)>),
     Texture(u64, String, Result<ColorImage>),
     Detected(PathBuf, Vec<[f32; 4]>),
+    DetectorIndex(Vec<PathBuf>),
     Hardware(String, u32, Option<u64>),
     Browse(Pick),
     Entries(u64, Result<Vec<(PathBuf, bool)>>),
@@ -173,6 +177,8 @@ pub struct Studio {
     pub boxes: Vec<[f32; 4]>,
     pub start_box: Option<Pos2>,
     pub active: Option<Active>,
+    pub(crate) step_texture: Option<TextureHandle>,
+    pub(crate) batch_count: u32,
     pub ctx: Context,
     rx: mpsc::Receiver<Msg>,
     tx: mpsc::Sender<Msg>,
@@ -200,7 +206,7 @@ pub struct Studio {
     offer: offer::Offer,
     scans: usize,
     pub local_query: String,
-    pub(crate) retry_review: Option<u64>,
+    pub(crate) retry_review: Option<(u64, crate::studio::Retry)>,
     pub lora_trials: std::collections::HashMap<PathBuf, PathBuf>,
     pub checking_updates: bool,
     dismiss_update: bool,
@@ -290,6 +296,8 @@ impl Studio {
             boxes: vec![],
             start_box: None,
             active: None,
+            step_texture: None,
+            batch_count: 1,
             ctx: ctx.clone(),
             rx,
             tx,
@@ -329,6 +337,7 @@ impl Studio {
         };
         app.welcome.fresh = fresh;
         app.load_index();
+        app.scan_detectors(None);
         app.spawn(|| {
             let (desc, vram, ram) = bop_not_slop::hardware::detect();
             Ok(Msg::Hardware(desc, vram, ram))
@@ -488,10 +497,16 @@ impl Studio {
             let chosen = path.or_else(|| {
                 let d = rfd::FileDialog::new();
                 match &what {
-                    Pick::Folder | Pick::Dataset | Pick::WelcomeFolder | Pick::Storage => {
-                        d.pick_folder()
-                    }
-                    Pick::Init | Pick::Mask | Pick::ControlImage => d
+                    Pick::Folder
+                    | Pick::DetectorFolder
+                    | Pick::Dataset
+                    | Pick::WelcomeFolder
+                    | Pick::Storage
+                    | Pick::DetailFile(_, DetailSlot::Directory) => d.pick_folder(),
+                    Pick::Init
+                    | Pick::Mask
+                    | Pick::ControlImage
+                    | Pick::DetailFile(_, DetailSlot::Guide) => d
                         .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
                         .pick_file(),
                     Pick::CharacterProfile(_) => d
@@ -505,8 +520,15 @@ impl Studio {
                     Pick::TrainingCheckpoint(_)
                     | Pick::Match(_)
                     | Pick::ControlModel(_)
-                    | Pick::DetailModel
+                    | Pick::DetailFile(_, DetailSlot::Network)
                     | Pick::Upscaler => d.add_filter("SafeTensors", &["safetensors"]).pick_file(),
+                    Pick::DetailFile(_, DetailSlot::Detector | DetailSlot::RestoreDetector)
+                    | Pick::Detector => d
+                        .add_filter("YOLO detector", &["safetensors", "onnx"])
+                        .pick_file(),
+                    Pick::DetailFile(..) => {
+                        d.add_filter("Model", &["safetensors", "gguf"]).pick_file()
+                    }
                     Pick::Renderer | Pick::Trainer => d
                         .set_title("Choose a trusted local engine executable")
                         .pick_file(),
@@ -616,6 +638,7 @@ impl Studio {
             Pick::T5 => g.t5xxl = Some(path),
             Pick::Llm => g.llm = Some(path),
             Pick::Detector => self.s.detector = Some(path),
+            Pick::DetectorFolder => self.scan_detectors(Some(path)),
             // File dialogs run off-thread. Discard selections for a model or
             // profile that has since been replaced or cleared.
             Pick::CharacterProfile(model) if model == g.model => {
@@ -634,7 +657,7 @@ impl Studio {
                 g.effects.control_model = Some(path);
             }
             Pick::ControlImage => g.effects.control_image = Some(path),
-            Pick::DetailModel => g.effects.detector = Some(path),
+            Pick::DetailFile(i, slot) => g.effects.select_detail_file(i, slot, path),
             Pick::Upscaler => g.effects.upscaler_model = Some(path),
             _ => (),
         }
@@ -663,6 +686,15 @@ impl Studio {
         self.s.page = Page::Create;
         self.mark_changed();
         self.say(format!("Added {} to Create", m.name));
+    }
+    pub(crate) fn enqueue_detail(&mut self, name: String, index: usize, slot: DetailSlot) {
+        let mut job = Job::new(Task::Weight(name), &self.s.jobs);
+        job.detail_target = Some((index, slot));
+        self.live.cancel();
+        self.say(format!("Queued {}", job.task.title()));
+        self.s.jobs.push(job);
+        self.save_state();
+        self.ctx.request_repaint();
     }
     pub fn enqueue(&mut self, mut task: Task) {
         if let Task::Generate(g, _) = &task
@@ -699,6 +731,7 @@ impl Studio {
     pub(crate) fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::ModelTrashed(result) => self.finish_removal(result),
+            Msg::DetectorIndex(files) => self.detectors_loaded(files),
             Msg::Browse(what) => self.start_browse(what),
             Msg::Entries(id, entries) => self.receive_entries(id, entries),
             Msg::Exported(path) => {
@@ -982,6 +1015,23 @@ impl Studio {
         }
         if let Some(active) = &mut self.active {
             self.ctx.request_repaint_after(Duration::from_millis(150));
+            if let Some(frame) = active
+                .previews
+                .as_ref()
+                .and_then(bop_not_slop::generation::StepPreviews::take)
+            {
+                let size = [frame.width() as usize, frame.height() as usize];
+                let image = ColorImage::from_rgb(size, frame.as_raw());
+                if let Some(texture) = &mut self.step_texture {
+                    texture.set(image, TextureOptions::LINEAR);
+                } else {
+                    self.step_texture = Some(self.ctx.load_texture(
+                        "Sampling preview",
+                        image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
             let result = loop {
                 match active.rx.try_recv() {
                     Ok(bop_not_slop::runtime::Event::Saving) => {
@@ -1017,6 +1067,7 @@ impl Studio {
                 let id = active.id;
                 let cancelled = active.cancel.load(Ordering::Relaxed);
                 self.active = None;
+                self.step_texture = None;
                 let job = self.s.jobs.iter_mut().find(|j| j.id == id).unwrap();
                 job.millis = ms;
                 match result {
@@ -1024,6 +1075,7 @@ impl Studio {
                         job.status = Status::Done;
                         job.output = Some(c.output.clone());
                         let task = job.task.clone();
+                        let detail_target = job.detail_target;
                         let mut note = format!(
                             "Completed  ·  {}  ·  {:.2} s",
                             task.title(),
@@ -1062,6 +1114,22 @@ impl Studio {
                                 {
                                     note = format!("{name} verified. Enable it in Create.");
                                 } else {
+                                    let e = &mut self.s.gen_settings.effects;
+                                    if let Some((i, slot @ (DetailSlot::Detector|DetailSlot::RestoreDetector)))=detail_target {
+                                        // A slow download must not overwrite a newer user selection.
+                                        if e.detail && e.passes.get(i).is_some_and(|p|match slot {
+                                            DetailSlot::Detector=>p.detector.is_none(),
+                                            DetailSlot::RestoreDetector=>p.restore_detector.is_none(),
+                                            _=>false
+                                        }) {
+                                            e.select_detail_file(i,slot,c.output.clone());
+                                        } else {
+                                            note=format!("{name} ready in ADetailer. Your selection is unchanged.");
+                                        }
+                                    } else if e.detail && let Some(p)=e.passes.iter_mut().find(|p|p.enabled&&p.detector.is_none()) {
+                                        p.detector=Some(c.output.clone());
+                                        p.hd=false;
+                                    }
                                     self.s.detector = Some(c.output);
                                 }
                             }
@@ -1107,21 +1175,25 @@ impl Studio {
                         self.say(note);
                     }
                     Err(e) => {
-                        job.status = if cancelled {
-                            Status::Cancelled
+                        if cancelled {
+                            job.status = Status::Cancelled;
+                            job.note = "Cancelled".into();
                         } else {
-                            Status::Failed
-                        };
-                        job.note = if cancelled {
-                            "Cancelled".into()
-                        } else {
-                            format!("{e:#}")
-                        };
+                            job.fail(&e, &self.models);
+                        }
+                        let batch = job.batch;
                         let note = job.note.clone();
                         if let Task::Generate(_, Some(parent)) = job.task {
                             self.check_samples(parent);
                         }
-                        self.error(note);
+                        if let Some(batch) = batch {
+                            self.cancel_pending_batch(batch.id);
+                        }
+                        if cancelled {
+                            self.say(note);
+                        } else {
+                            self.error(note);
+                        }
                     }
                 }
                 self.save_state();
@@ -1142,11 +1214,12 @@ impl Studio {
                 _ => None,
             };
             let ctx = self.ctx.clone();
-            self.active = Some(Active::start(
+            self.active = Some(Active::start_with_previews(
                 job,
                 self.root.clone(),
                 self.s.workers.clone(),
                 token,
+                !self.s.hide_step_previews,
                 move || ctx.request_repaint(),
             ));
         }
@@ -1406,7 +1479,16 @@ impl Studio {
                         {
                             self.open(dir.to_owned());
                         }
-                        if preparing.is_some() && ui.button("View queue").clicked() {
+                        let failed_job = self.failed
+                            && self.s.page != Page::Queue
+                            && self
+                                .s
+                                .jobs
+                                .iter()
+                                .rev()
+                                .any(|j| j.status == Status::Failed && j.note == self.note);
+                        if (preparing.is_some() || failed_job) && ui.button("View queue").clicked()
+                        {
                             self.s.page = Page::Queue;
                         }
                         if !self.note.is_empty() && Icon::Close.button(ui, "Dismiss").clicked() {
@@ -1759,6 +1841,62 @@ mod tests {
         assert!(app.s.view.reduced);
         Ok(())
     }
+    #[test]
+    fn failed_batch_stops_before_starting_another_copy() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = Studio::new(&Context::default(), tmp.path().into(), Instant::now())?;
+        app.s.workers.renderer = tmp.path().join("missing-engine");
+        app.s.gen_settings.model = tmp.path().join("missing.safetensors");
+        app.s.gen_settings.prompt = "trees".into();
+        app.batch_count = 3;
+        app.submit();
+        assert_eq!(app.s.jobs.len(), 3);
+        spin(&mut app, |a| a.s.jobs[0].status == Status::Failed)?;
+        assert!(
+            app.s.jobs[1..]
+                .iter()
+                .all(|job| job.status == Status::Cancelled)
+        );
+        assert!(app.active.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Needs BOP_SD_CLI and BOP_SDXS. Observe a real intermediate draft and interrupt."]
+    fn observe_step_and_interrupt_batch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = Studio::new(&Context::default(), tmp.path().into(), Instant::now())?;
+        app.s.workers.renderer = std::env::var("BOP_SD_CLI")?.into();
+        let g = &mut app.s.gen_settings;
+        g.model = std::env::var("BOP_SDXS")?.into();
+        g.sdxs_defaults();
+        g.steps = 6;
+        g.threads = 2;
+        g.width = 256;
+        g.height = 256;
+        g.prompt = "a red teapot".into();
+        app.batch_count = 2;
+        app.submit();
+        anyhow::ensure!(app.s.jobs.len() == 2, "{}", app.note);
+        spin(&mut app, |a| {
+            a.step_texture.is_some() || matches!(a.s.jobs[0].status, Status::Done | Status::Failed)
+        })?;
+        let active = app.active.as_ref().context("No intermediate preview")?;
+        assert!(active.progress.0 < 6);
+        assert_eq!(app.step_texture.as_ref().unwrap().size(), [32, 32]);
+        active.cancel.store(true, Ordering::Relaxed);
+        spin(&mut app, |a| a.active.is_none())?;
+        assert!(app.step_texture.is_none());
+        assert!(
+            app.s
+                .jobs
+                .iter()
+                .all(|j| j.status == Status::Cancelled && j.output.is_none())
+        );
+        assert_eq!(fs::read_dir(tmp.path().join("runs"))?.count(), 0);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires BOP_SD_CLI and BOP_SDXS. Real local integration, no downloads."]
     fn studio_queues_renders_and_reopens_a_real_output() -> Result<()> {

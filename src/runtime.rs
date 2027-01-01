@@ -90,9 +90,20 @@ pub enum Status {
     Done,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    pub id: u64,
+    pub number: u32,
+    pub count: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Batch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_target: Option<(usize, crate::generation::DetailSlot)>,
     #[serde(default)]
     pub variation_group: Option<u64>,
     #[serde(default)]
@@ -100,6 +111,8 @@ pub struct Job {
     pub task: Task,
     pub status: Status,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_slot: Option<usize>,
     pub millis: u64,
     pub output: Option<PathBuf>,
 }
@@ -108,18 +121,79 @@ impl Job {
         Self {
             id: stamp().max(jobs.last().map_or(1, |j| j.id.saturating_add(1))),
             task,
+            batch: None,
+            detail_target: None,
             variation_group: None,
             model_directory: None,
             status: Status::Waiting,
             note: String::new(),
+            rejected_slot: None,
             millis: 0,
             output: None,
         }
+    }
+
+    pub fn rejected_lora(&self) -> Option<(usize, &Generation)> {
+        let Task::Generate(g, _) = &self.task else {
+            return None;
+        };
+        let slot = self.rejected_slot?;
+        (self.status == Status::Failed && g.character.is_none() && g.loras.get(slot)?.weight != 0.)
+            .then_some((slot, g))
+    }
+
+    pub fn fail(&mut self, error: &anyhow::Error, models: &[Model]) {
+        self.status = Status::Failed;
+        self.rejected_slot = error.downcast_ref::<UnmatchedLora>().map(|e| e.0);
+        self.note = self
+            .lora_message(models)
+            .unwrap_or_else(|| format!("{error:#}"));
+    }
+
+    pub fn lora_message(&self, models: &[Model]) -> Option<String> {
+        let (index, g) = self.rejected_lora()?;
+        let label = |path: &Path| {
+            models
+                .iter()
+                .find(|m| m.path.as_deref() == Some(path) && !m.name.is_empty())
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+        };
+        if g.effects.detail
+            && g.effects
+                .passes
+                .iter()
+                .any(|p| p.enabled && p.use_checkpoint)
+        {
+            return Some(format!(
+                "The engine couldn’t match LoRA #{} “{}”. Check the base and ADetailer checkpoints or retry without it in Queue.",
+                index + 1,
+                label(&g.loras[index].path)
+            ));
+        }
+        Some(format!(
+            "The engine couldn’t match LoRA #{} “{}” to “{}”. Retry without it in Queue.",
+            index + 1,
+            label(&g.loras[index].path),
+            label(&g.model)
+        ))
     }
 }
 
 pub fn recover(jobs: &mut [Job]) {
     for j in jobs {
+        // Recover the original stack slot from a failed job saved by 0.3.1.
+        if j.status == Status::Failed
+            && j.rejected_slot.is_none()
+            && j.note.starts_with("Engine stopped (")
+        {
+            j.rejected_slot = UnmatchedLora::parse(&j.note).map(|e| e.0);
+        }
         if matches!(j.status, Status::Running | Status::Waiting) {
             j.status = Status::Interrupted;
             j.note = "The app closed before completion. Retry when ready.".into();
@@ -179,6 +253,7 @@ pub struct Active {
     pub saving: bool,
     pub copying_base: bool,
     pub start: Instant,
+    pub previews: Option<generation::StepPreviews>,
 }
 
 impl Drop for Active {
@@ -195,16 +270,30 @@ impl Active {
         token: Option<String>,
         wake: impl Fn() + Send + 'static,
     ) -> Self {
+        Self::start_with_previews(job, root, workers, token, false, wake)
+    }
+
+    pub fn start_with_previews(
+        job: &Job,
+        root: PathBuf,
+        workers: Workers,
+        token: Option<String>,
+        preview: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let id = job.id;
         let task = job.task.clone();
+        let previews = (preview && matches!(&task, Task::Generate(g, _) if g.character.is_none()))
+            .then(generation::StepPreviews::default);
         let location = (
             id,
             job.model_directory
                 .clone()
                 .unwrap_or_else(|| root.join("models")),
+            previews.clone(),
         );
         let start = Instant::now();
         thread::spawn(move || {
@@ -252,6 +341,7 @@ impl Active {
             copying_base: false,
             remaining: None,
             start,
+            previews,
         }
     }
 }
@@ -274,7 +364,7 @@ pub fn render(
 fn execute(
     task: Task,
     root: &Path,
-    (id, models): (u64, PathBuf),
+    (id, models, previews): (u64, PathBuf, Option<generation::StepPreviews>),
     workers: Workers,
     token: Option<&str>,
     cancel: &AtomicBool,
@@ -345,7 +435,16 @@ fn execute(
         }
         Task::Generate(g, _) => {
             let path = runs.join(format!("{id}.png"));
-            render(&g, &workers.renderer, &engines, &path, cancel, &mut report)?;
+            let ready = generation::anima::resolve(&g, root, cancel)?;
+            generation::render_with_previews(
+                &ready,
+                &workers.renderer,
+                &engines,
+                &path,
+                cancel,
+                &mut report,
+                previews.as_ref(),
+            )?;
             path
         }
         Task::Train(t) => {
@@ -435,6 +534,38 @@ pub fn hidden(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+#[derive(Debug)]
+struct UnmatchedLora(usize);
+
+impl UnmatchedLora {
+    // Generation::prepare numbers aliases before filtering out muted adapters.
+    // Detect the specific sd.cpp error before truncating long Windows paths.
+    fn parse(line: &str) -> Option<Self> {
+        let (_, failure) = line.split_once("[E] generate failed: ")?;
+        let (_, path) = failure.split_once("LoRA '")?;
+        let (path, _) = path.rsplit_once("' has no matching model weights")?;
+        let name = path.rsplit(['/', '\\']).next()?.strip_prefix("adapter-")?;
+        let (slot, ext) = name.split_once('.')?;
+        if !ext.eq_ignore_ascii_case("safetensors") && !ext.eq_ignore_ascii_case("gguf") {
+            return None;
+        }
+        let index: usize = slot.parse().ok()?;
+        (index < 32 && index.to_string() == slot).then_some(Self(index))
+    }
+}
+
+impl std::fmt::Display for UnmatchedLora {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The engine couldn’t match LoRA #{} to this model. Set its strength to zero to skip it.",
+            self.0 + 1
+        )
+    }
+}
+
+impl std::error::Error for UnmatchedLora {}
+
 // sd.cpp reports the actual failing tensor before model_runtime.cpp
 // emits its generic failure. Keep one actionable line and one bounded detail.
 fn model_error(line: &str, lower: &str) -> Option<String> {
@@ -483,6 +614,16 @@ pub fn run(
     progress: fn(&str) -> Option<(u32, u32)>,
     report: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
+    run_with_tick(cmd, cancel, progress, report, || {})
+}
+
+pub(crate) fn run_with_tick(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    progress: fn(&str) -> Option<(u32, u32)>,
+    report: &mut impl FnMut(u64, u64),
+    mut tick: impl FnMut(),
+) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
     let mut child = hidden(cmd)
         .stdin(Stdio::null())
@@ -498,6 +639,7 @@ pub fn run(
     let mut error = String::new();
     let mut last = String::new();
     let mut model_issue = None;
+    let mut lora_issue = None;
     let mut out_of_memory = false;
     let mut exit = None;
     loop {
@@ -509,6 +651,7 @@ pub fn run(
         if exit.is_none() {
             exit = child.try_wait()?;
         }
+        tick();
         match rx.recv_timeout(Duration::from_millis(45)) {
             Ok(line) => {
                 if let Some((n, total)) = progress(&line) {
@@ -521,6 +664,9 @@ pub fn run(
                 {
                     out_of_memory = true;
                 } else {
+                    if lora_issue.is_none() && s.contains("no matching model weights") {
+                        lora_issue = UnmatchedLora::parse(&line);
+                    }
                     if model_issue.is_none() {
                         model_issue = model_error(&line, &s);
                     }
@@ -551,6 +697,9 @@ pub fn run(
                 "Out of memory. Try a smaller size, enable memory saving, or reduce training rank."
             );
         }
+        if let Some(issue) = lora_issue {
+            return Err(issue.into());
+        }
         if let Some(issue) = model_issue {
             bail!("{issue}");
         }
@@ -565,6 +714,81 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lora_failure_recovers_only_active_aliases_in_original_order() {
+        let g = Generation {
+            model: "base.safetensors".into(),
+            loras: vec![
+                generation::Lora {
+                    path: "muted.safetensors".into(),
+                    weight: 0.,
+                },
+                generation::Lora {
+                    path: "bns-987.safetensors".into(),
+                    weight: -0.6,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut model = Model::default();
+        model.name = "Sketch".into();
+        model.path = Some(g.loras[1].path.clone());
+        let mut j = Job::new(Task::Generate(Box::new(g), None), &[]);
+        let line = r"[E] generate failed: line 42, column 15: LoRA 'C:\A user's files\.render-test\adapter-1.safetensors' has no matching model weights --- main.cpp:841";
+        j.fail(&UnmatchedLora::parse(line).unwrap().into(), &[model]);
+        assert!(j.note.contains("#2") && j.note.contains("Sketch") && j.note.contains("base"));
+        assert!(!j.note.contains("render-test") && !j.note.contains("bns-"));
+        let saved: Job = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
+        assert_eq!(saved.rejected_lora().unwrap().0, 1);
+        let old = format!("Engine stopped (exit code: 1). {line}");
+        for (name, slot) in [
+            ("adapter-1.safetensors", Some(1)),
+            ("adapter-0.safetensors", None),
+            ("adapter-2.safetensors", None),
+            ("adapter-1.safetensors.bak", None),
+            ("adapter-01.gguf", None),
+            ("my-adapter-1.gguf", None),
+        ] {
+            j.note = old.replace("adapter-1.safetensors", name);
+            j.rejected_slot = None;
+            recover(std::slice::from_mut(&mut j));
+            assert_eq!(j.rejected_lora().map(|(i, _)| i), slot, "{name}");
+        }
+        assert!(
+            UnmatchedLora::parse(&line.replace("has no matching model weights", "was not found"))
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_alias_failure_survives_truncation_but_does_not_hide_oom() {
+        let line = format!(
+            "[E] generate failed: LoRA '/{}/adapter-3.GGUF' has no matching model weights",
+            "directory/".repeat(48)
+        );
+        for extra in ["", "out of memory"] {
+            let error = run(
+                Command::new("sh").args([
+                    "-c",
+                    r#"echo "$1" >&2; echo "$2" >&2; exit 1"#,
+                    "fixture",
+                    &line,
+                    extra,
+                ]),
+                &AtomicBool::new(false),
+                |_| None,
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            if extra.is_empty() {
+                assert_eq!(error.downcast_ref::<UnmatchedLora>().unwrap().0, 3);
+            } else {
+                assert!(error.to_string().contains("Out of memory"));
+            }
+        }
+    }
+
     #[test]
     fn model_diagnostics_name_the_failing_component() {
         for (line, expected) in [

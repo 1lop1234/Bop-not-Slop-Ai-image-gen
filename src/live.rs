@@ -231,7 +231,7 @@ impl Studio {
             }
         }
         let mismatch = base.is_some_and(|m| {
-            g.loras.iter().any(|l| {
+            g.loras.iter().filter(|l| l.weight != 0.).any(|l| {
                 self.models
                     .iter()
                     .find(|a| a.path.as_ref() == Some(&l.path))

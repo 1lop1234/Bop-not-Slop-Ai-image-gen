@@ -5,7 +5,7 @@ mod native;
 #[cfg(test)]
 mod tests;
 
-use super::{Generation, Prepared, RELEASE};
+use super::{Generation, Prepared, RELEASE, StepPreviews, preview::MAX_EDGE};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -184,6 +184,7 @@ impl Key {
 
 enum Reply {
     Step(u64, u64),
+    Preview(image::RgbImage),
     Pixels(Vec<u8>),
 }
 
@@ -198,6 +199,16 @@ fn replies(pipe: impl Read, tx: mpsc::SyncSender<Reply>) -> Result<()> {
         let parts: Vec<_> = line.split_whitespace().collect();
         let reply = match parts.as_slice() {
             ["step", n, t] => Reply::Step(n.parse()?, t.parse()?),
+            ["preview", width, height] => {
+                let (w, h): (u32, u32) = (width.parse()?, height.parse()?);
+                ensure!(
+                    (1..=MAX_EDGE).contains(&w) && (1..=MAX_EDGE).contains(&h),
+                    "Invalid preview dimensions"
+                );
+                let mut frame = image::RgbImage::new(w, h);
+                pipe.read_exact(frame.as_mut())?;
+                Reply::Preview(frame)
+            }
             ["rgb", len, sha] => {
                 let len: usize = len.parse()?;
                 ensure!((1..=4096 * 4096 * 3).contains(&len), "Invalid pixel count");
@@ -296,8 +307,9 @@ impl Worker {
         g: &Generation,
         cancel: &AtomicBool,
         progress: &mut impl FnMut(u64, u64),
+        previews: Option<&StepPreviews>,
     ) -> Result<Vec<u8>> {
-        let mut request = serde_json::to_vec(g)?;
+        let mut request = serde_json::to_vec(&(g, previews.is_some()))?;
         ensure!(request.len() < MAX_REQUEST, "Oversized request");
         request.push(b'\n');
         self.child
@@ -309,6 +321,11 @@ impl Worker {
             ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
             match self.rx.recv_timeout(Duration::from_millis(24)) {
                 Ok(Reply::Step(n, t)) => progress(n, t),
+                Ok(Reply::Preview(frame)) => {
+                    if let Some(previews) = previews {
+                        previews.publish(frame);
+                    }
+                }
                 Ok(Reply::Pixels(buf)) => {
                     ensure!(
                         buf.len() == g.width as usize * g.height as usize * 3,
@@ -341,6 +358,18 @@ pub fn try_render(
     cancel: &AtomicBool,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<bool> {
+    try_render_preview(g, exe, engines, prepared, cancel, progress, None)
+}
+
+pub(super) fn try_render_preview(
+    g: &Generation,
+    exe: &Path,
+    engines: &Path,
+    prepared: &Prepared,
+    cancel: &AtomicBool,
+    progress: &mut impl FnMut(u64, u64),
+    previews: Option<&StepPreviews>,
+) -> Result<bool> {
     ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
     let Ok(mut slot) = WORKER.lock() else {
         return Ok(false);
@@ -356,7 +385,7 @@ pub fn try_render(
         };
         *slot = Some(worker);
     }
-    let result = slot.as_mut().unwrap().render(g, cancel, progress);
+    let result = slot.as_mut().unwrap().render(g, cancel, progress, previews);
     if cancel.load(Ordering::Relaxed) {
         *slot = None;
         anyhow::bail!("Canceled");
@@ -397,12 +426,12 @@ fn serve() -> Result<()> {
             return Ok(());
         }
         ensure!(line.last() == Some(&b'\n'), "Incomplete request");
-        let g: Generation = serde_json::from_slice(&line)?;
+        let (g, previews): (Generation, bool) = serde_json::from_slice(&line)?;
         g.validate()?;
         if session.is_none() {
             session = Some(native::Session::new(dir, &g)?);
         }
-        let pixels = session.as_ref().unwrap().generate(&g)?;
+        let pixels = session.as_ref().unwrap().generate(&g, previews)?;
         let mut out = io::stdout().lock();
         writeln!(out, "rgb {} {:x}", pixels.len(), Sha256::digest(&pixels))?;
         out.write_all(&pixels)?;

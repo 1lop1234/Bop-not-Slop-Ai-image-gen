@@ -60,7 +60,30 @@ fn detach(g: &mut Generation, path: &Path) {
     if g.character.as_ref().is_some_and(|c| c.adapter == path) {
         g.character = None;
     }
-    if clear(&mut g.effects.detector, path) {
+    for p in &mut g.effects.passes {
+        if clear(&mut p.detector, path) {
+            p.enabled = false;
+        }
+        if clear(&mut p.restore_detector, path) {
+            p.restore_face = false;
+        }
+        if clear(&mut p.checkpoint, path) {
+            p.use_checkpoint = false;
+        }
+        if clear(&mut p.vae, path) {
+            p.use_vae = false;
+        }
+        if clear(&mut p.control_model, path) {
+            p.control = "None".into();
+        }
+        for slot in [&mut p.clip_l, &mut p.clip_g, &mut p.t5xxl] {
+            clear(slot, path);
+        }
+        if p.clip_l.is_none() && p.clip_g.is_none() && p.t5xxl.is_none() {
+            p.use_modules = false;
+        }
+    }
+    if !g.effects.passes.iter().any(|p| p.enabled) {
         g.effects.detail = false;
     }
     if clear(&mut g.effects.control_model, path) {
@@ -139,7 +162,7 @@ impl Studio {
             .frame(card().fill(PANEL))
             .show(ctx, |ui| {
                 ui.set_width((ctx.screen_rect().width() - 48.).clamp(200., 440.));
-                title(ui, "Remove model?");
+                title(ui, "Uninstall model?");
                 ui.label(RichText::new(&m.name).strong());
                 hint(ui, bytes(m.bytes));
                 ScrollArea::vertical().max_height(104.).show(ui, |ui| {
@@ -149,7 +172,7 @@ impl Studio {
                     ui.spinner();
                     return;
                 }
-                hint(ui, "Removing the listing keeps the file. Moving it to trash affects every app using this path. Saved images stay.");
+                hint(ui, "Removing the listing keeps the file. Uninstalling moves it to the system trash for every app using this path. Saved images stay.");
                 if let Err(e) = &can_remove {
                     ui.colored_label(Color32::LIGHT_RED, e.to_string());
                 }
@@ -157,7 +180,7 @@ impl Studio {
                     if ui.button("Cancel").clicked() {
                         ui.close();
                     }
-                    remove = ui.add_enabled(can_remove.is_ok(), Button::new("Remove from Library"))
+                    remove = ui.add_enabled(can_remove.is_ok(), Button::new("Remove listing only"))
                         .on_hover_text("Keep the file and clear its selection in Create.")
                         .clicked();
                     let action = if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" };

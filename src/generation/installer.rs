@@ -20,6 +20,16 @@ struct Package {
     sha256: &'static str,
 }
 
+pub(super) const SEGMENT: crate::tagger::FileSpec = crate::tagger::FileSpec(
+    "yolov8n-seg.onnx",
+    13_834_790,
+    "cb1e689c548b3fa019691c9c1762f38a76276981ce75d31f6c5aae396dbff78b",
+);
+
+pub(super) fn runtime_folder(folder: &Path) -> PathBuf {
+    folder.join(".bno-person-ort122")
+}
+
 const LINUX_CPU: Package = Package {
     name: "sd-master-400a530-bin-Linux-Ubuntu-24.04-x86_64.zip",
     size: 35499266,
@@ -346,13 +356,41 @@ pub fn starter_weights() -> Vec<Starter> {
                 sha256: "087a5b5e5560ee71df9d11cf8bdb109f899713ece3964c474df3573fcae6b1e8",
             },
         ),
+        (
+            "Portrait · YOLOv8s",
+            "AGPL-3.0",
+            DETECTORS,
+            REV,
+            Package {
+                name: "face_yolov8s.safetensors",
+                size: 22_284_028,
+                sha256: "62d2e234f6df3c4d72ac9fe2b59c8774eea5c33914a654176a30c004b0977891",
+            },
+        ),
+        (
+            "Person · YOLOv8n-seg",
+            "AGPL-3.0",
+            "mobilint/YOLOv8n-seg",
+            "c0a57c1c4851048fe39a0b0d6523e58c3b435953",
+            Package {
+                name: SEGMENT.0,
+                size: SEGMENT.1,
+                sha256: SEGMENT.2,
+            },
+        ),
     ]
     .into_iter()
+    .filter(|(_, _, _, _, file)| file.name != SEGMENT.0 || crate::tagger::SUPPORTED)
     .map(|(name, license, repository, revision, file)| Starter {
         name: name.into(),
         license: license.into(),
         source: format!("https://huggingface.co/{repository}/tree/{revision}"),
-        bytes: file.size,
+        bytes: file.size
+            + if file.name == SEGMENT.0 {
+                crate::tagger::RUNTIME_BYTES
+            } else {
+                0
+            },
         repository,
         revision,
         file,
@@ -536,7 +574,15 @@ pub fn install_weight(
     let file = starter.file;
     fs::create_dir_all(root)?;
     let path = root.join(file.name);
-    let notify = |n| progress(n, file.size);
+    let runtime = if file.name == SEGMENT.0 {
+        crate::tagger::install_runtime(&runtime_folder(root), cancel, |done, _| {
+            progress(done, starter.bytes)
+        })?;
+        crate::tagger::RUNTIME_BYTES
+    } else {
+        0
+    };
+    let notify = |n| progress(n + runtime, starter.bytes);
     if path.try_exists()? {
         ensure!(
             path.symlink_metadata()?.is_file(),
@@ -688,14 +734,14 @@ mod tests {
 }
 
 #[test]
-#[ignore = "Downloads the face and hand detector files from Hugging Face"]
+#[ignore = "Downloads verified face, hand and person detectors and an ONNX runtime"]
 fn install_detectors() -> Result<()> {
     let root = tempfile::tempdir()?;
     for starter in starter_weights().into_iter().skip(1) {
         let fetch = || install_weight(&starter, root.path(), &AtomicBool::new(false), |_, _| {});
         let path = fetch()?;
         assert_eq!(fetch()?, path);
-        assert_eq!(path.metadata()?.len(), starter.bytes);
+        assert_eq!(path.metadata()?.len(), starter.file.size);
     }
     Ok(())
 }

@@ -23,6 +23,48 @@ pub(super) fn fit(model: &Model, base: Option<&Model>) -> Fit {
     }
 }
 
+pub(super) fn alternative_base(ui: &mut Ui, adapter: &Model, models: &[Model]) -> Option<usize> {
+    let mut selected = None;
+    let button = ui.small_button("Switch base…").on_hover_text(
+        "Choose a matching or related base from your Library. Keep this LoRA in the stack.",
+    );
+    Popup::menu(&button)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(275.);
+            ScrollArea::vertical().max_height(215.).show(ui, |ui| {
+                let mut any = false;
+                for (i, m) in models.iter().enumerate() {
+                    if m.kind != Kind::Checkpoint
+                        || !matches!(fit(adapter, Some(m)), Fit::Match | Fit::Related)
+                    {
+                        continue;
+                    }
+                    let Some(path) = &m.path else { continue };
+                    any = true;
+                    if ui
+                        .add(Button::new(format!("{} · {}", m.name, m.family)).truncate())
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        selected = Some(i);
+                        ui.close();
+                    }
+                }
+                if !any {
+                    hint(
+                        ui,
+                        format!(
+                            "Add a {} checkpoint or a related base under Base model.",
+                            adapter.family
+                        ),
+                    );
+                }
+            });
+        });
+    selected
+}
+
 impl Studio {
     pub(crate) fn needs_lora_review(&self, model: &Model, base: &Model) -> bool {
         fit(model, Some(base)) == Fit::Mismatch
@@ -43,6 +85,11 @@ impl Studio {
             if ui.link("Add file").on_hover_text("Open a .safetensors or .gguf file directly in Create.").clicked() {
                 self.pick(Pick::File);
             }
+            if kind == Kind::Checkpoint && self.current_checkpoint().is_some()
+                && ui.link("Uninstall").on_hover_text("Review the selected model and its file before removing it.").clicked()
+                && let Some(m)=self.current_checkpoint().cloned() {
+                self.request_model_removal(&m);
+            }
             if ui.link("Discover").on_hover_text("Browse models online. You can also open Discover in the top bar.").clicked() {
                 self.discover_models(kind);
             }
@@ -50,6 +97,8 @@ impl Studio {
     }
 
     pub(super) fn base_picker(&mut self, ui: &mut Ui) {
+        let selected = self.current_checkpoint();
+        let selected_text = selected.map(|m| m.name.clone());
         let g = &mut self.s.gen_settings;
         let mut bases = self
             .models
@@ -64,20 +113,25 @@ impl Studio {
                 .selected_text(if g.model.as_os_str().is_empty() {
                     "Choose a base model".to_owned()
                 } else {
-                    filename(&g.model)
+                    selected_text.unwrap_or_else(|| filename(&g.model))
                 })
                 .show_ui(ui, |ui| {
                     for m in bases {
                         let path = m.path.as_ref().unwrap();
                         if ui
-                            .selectable_label(g.model == *path, short(&m.name, 32))
+                            .selectable_label(
+                                g.model == *path,
+                                format!("{} · {}", short(&m.name, 32), m.family),
+                            )
                             .on_hover_text(format!("{}\n{}", m.family, path.display()))
                             .clicked()
                         {
                             crate::presets::choose_checkpoint(g, m, &self.models);
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text(g.model.display().to_string());
         } else {
             if ui
                 .link("Try the starter model")
@@ -322,7 +376,7 @@ impl Studio {
     pub(super) fn readiness(&mut self, ui: &mut Ui) {
         let g = &self.s.gen_settings;
         let base = self.current_checkpoint();
-        let mismatch = g.loras.iter().any(|l| {
+        let mismatch = g.loras.iter().filter(|l| l.weight != 0.).any(|l| {
             self.models
                 .iter()
                 .find(|m| m.path.as_ref() == Some(&l.path))
@@ -340,7 +394,7 @@ impl Studio {
         }else if self.anima_requirements().is_some_and(|missing| missing.contains(&true)) {
             (amber,"This Anima model needs extra files. Choose Set up Anima or select files in Separate weights.",Page::Create)
         }else if mismatch{
-            (amber,"Some LoRAs may behave differently or have no effect. Click to review.",Page::Create)
+            (amber,"Some LoRAs may fail to load or change the image differently. Click to review.",Page::Create)
         }else if self.vram>0 && g.backend!="cpu" && g.vram_gb.saturating_mul(1024)>self.vram {
             (amber,"The VRAM budget exceeds detected free memory. Check VRAM under Sampling.",Page::Create)
         }else{
@@ -429,6 +483,12 @@ mod tests {
             app.submit();
             if family == "SD 1.5" {
                 assert!(app.s.jobs.is_empty() && !app.failed);
+                app.s.gen_settings.loras[0].weight = 0.;
+                app.submit();
+                assert_eq!(app.s.jobs.len(), 1);
+                assert!(app.lora_trials.is_empty());
+                app.s.jobs.clear();
+                app.s.gen_settings.loras[0].weight = 1.;
                 app.lora_trials
                     .insert(adapter.path.unwrap(), base.path.unwrap());
                 app.submit();

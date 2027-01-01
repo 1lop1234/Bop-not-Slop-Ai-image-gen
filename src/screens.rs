@@ -5,7 +5,8 @@ use crate::app::{Page, Studio};
 use anyhow::{Result, ensure};
 use bop_not_slop::catalog::{self, Kind};
 use eframe::egui::{
-    ColorImage, Context, ImageData, Pos2, RawInput, Rect, TextureId, Vec2,
+    ColorImage, Context, Event, ImageData, Modifiers, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, Shape, TextureId, Vec2,
     epaint::{Primitive, Vertex},
     pos2, vec2,
 };
@@ -102,16 +103,33 @@ fn render_when(
     size: Vec2,
     ready: impl Fn(&Studio) -> bool,
 ) -> Result<image::RgbImage> {
+    render_after(app, size, ready, &[])
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Click(&'static str),
+    Scroll(f32),
+}
+
+fn render_after(
+    app: &mut Studio,
+    size: Vec2,
+    ready: impl Fn(&Studio) -> bool,
+    actions: &[Action],
+) -> Result<image::RgbImage> {
+    let mut events = vec![];
     let mut ready_last_frame = false;
     let ctx = app.ctx.clone();
     let mut atlas = Atlas::new();
     let mut screen = image::RgbImage::new(size.x as u32, size.y as u32);
     // Give scroll areas, side panels and text wraps time to settle before drawing.
     let start = Instant::now();
-    for frame in 0.. {
+    for frame in 0_usize.. {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(frame as f64 / 60.),
+            events: std::mem::take(&mut events),
             ..Default::default()
         };
         let out = ctx.run(input, |cx| app.draw(cx));
@@ -127,7 +145,45 @@ fn render_when(
                 atlas.insert(id, (*source).clone());
             }
         }
-        let settled = app.pending == 0 && !app.loading_covers() && ready(app);
+        // Allow the sidebar's smooth scrolling to settle between inputs.
+        if frame >= 2
+            && (frame - 2).is_multiple_of(20)
+            && let Some(action) = actions.get((frame - 2) / 20)
+        {
+            match *action {
+                Action::Click(label) => {
+                    let pos = out
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            Shape::Text(t) if t.galley.text().starts_with(label) => {
+                                Some(t.pos + t.galley.mesh_bounds.center().to_vec2())
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| anyhow::anyhow!("Missing control {label}"))?;
+                    events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                Action::Scroll(dy) => {
+                    events.push(Event::PointerMoved(pos2(size.x - 55., 140.)));
+                    events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., -dy),
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+        }
+        let settled =
+            frame > actions.len() * 20 && app.pending == 0 && !app.loading_covers() && ready(app);
         if frame >= 2 && settled && ready_last_frame {
             ensure!(out.pixels_per_point == 1.);
             let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -259,19 +315,7 @@ fn capture() -> Result<()> {
                 filters.models.push(model);
             }
             render(&mut filters, size)?.save(dir.join(format!("filters{suffix}.png")))?;
-            let mut app = Studio::new(&Context::default(), temp.path().into(), Instant::now())?;
-            app.s.page = Page::Create;
-            app.s.speed_offer_seen = true;
-            app.s.workers.renderer = app.root.join("sd-cli");
-            fs::write(&app.s.workers.renderer, "fixture")?;
-            let mut base = catalog::Model::default();
-            base.kind = Kind::Checkpoint;
-            base.family = "SDXL".into();
-            base.name = "Sunroom".into();
-            base.path = Some(app.root.join("Sunroom.safetensors"));
-            app.s.gen_settings.model = base.path.clone().unwrap();
-            fs::write(&app.s.gen_settings.model, "fixture")?;
-            app.models.push(base);
+            let mut app = create_fixture(temp.path().into())?;
             let mut adapter = catalog::Model::default();
             adapter.kind = Kind::Lora;
             adapter.name = "Watercolor".into();
@@ -308,6 +352,61 @@ fn capture() -> Result<()> {
                 Studio::new(&Context::default(), cache.path().to_owned(), Instant::now())?;
             details.right = true;
             render(&mut details, size)?.save(dir.join(format!("details{suffix}.png")))?;
+        }
+    }
+    Ok(())
+}
+
+fn create_fixture(root: PathBuf) -> Result<Studio> {
+    let mut app = Studio::new(&Context::default(), root, Instant::now())?;
+    app.s.page = Page::Create;
+    app.s.speed_offer_seen = true;
+    app.s.workers.renderer = app.root.join("sd-cli");
+    fs::write(&app.s.workers.renderer, "fixture")?;
+    let mut base = catalog::Model::default();
+    base.kind = Kind::Checkpoint;
+    base.family = "SDXL".into();
+    base.name = "Sunroom".into();
+    base.path = Some(app.root.join("Sunroom.safetensors"));
+    app.s.gen_settings.model = base.path.clone().unwrap();
+    fs::write(&app.s.gen_settings.model, "fixture")?;
+    app.models.push(base);
+    Ok(app)
+}
+
+#[test]
+#[ignore = "write ADetailer layout PNGs to BOP_SCREEN_DIR"]
+fn capture_adetailer() -> Result<()> {
+    use Action::{Click, Scroll};
+    let dir = std::env::var_os("BOP_SCREEN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("bop-screens"));
+    fs::create_dir_all(&dir)?;
+    for (suffix, size) in [("", vec2(1360., 850.)), ("-compact", vec2(900., 620.))] {
+        for (section, actions) in [
+            ("detail", vec![Click("ADetailer"), Scroll(165.)]),
+            (
+                "inpaint",
+                vec![
+                    Click("ADetailer"),
+                    Scroll(245.),
+                    Click("Inpaint parameters"),
+                    Scroll(375.),
+                ],
+            ),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let mut app = create_fixture(temp.path().into())?;
+            app.s.gen_settings.prompt = "A portrait in watercolor, sunlit garden".into();
+            let e = &mut app.s.gen_settings.effects;
+            e.detail = true;
+            e.passes[0].detector = Some("yolov8n-seg.onnx".into());
+            e.passes[0].prompt = "Soft daylight, delicate brushwork".into();
+            e.passes[0].use_steps = true;
+            e.passes[1].enabled = true;
+            e.passes[1].detector = Some("face_yolov8n.safetensors".into());
+            render_after(&mut app, size, |_| true, &actions)?
+                .save(dir.join(format!("{section}{suffix}.png")))?;
         }
     }
     Ok(())

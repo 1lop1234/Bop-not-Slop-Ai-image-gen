@@ -1,4 +1,6 @@
+mod adetailer;
 mod character;
+pub(crate) mod detector_folders;
 fn render_phase(a: &Active) -> &'static str {
     let (done, total) = a.progress;
     if a.saving {
@@ -35,6 +37,31 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    Exact,
+    WithoutRejected,
+    WithoutLoras,
+}
+
+impl Retry {
+    fn task(self, job: &Job) -> Option<Task> {
+        let mut task = job.task.clone();
+        if self != Self::Exact {
+            let (index, _) = job.rejected_lora()?;
+            let Task::Generate(g, _) = &mut task else {
+                return None;
+            };
+            if self == Self::WithoutRejected {
+                g.loras.remove(index);
+            } else {
+                g.loras.clear();
+            }
+        }
+        Some(task)
+    }
+}
 
 impl Studio {
     fn export_menu(&mut self, ui: &mut Ui, path: &std::path::Path, wide: bool) {
@@ -81,8 +108,8 @@ impl Studio {
             });
     }
 
-    fn retry_mismatches(&self, job: &Job) -> Vec<(PathBuf, PathBuf, String)> {
-        let Task::Generate(g, _) = &job.task else {
+    fn retry_mismatches(&self, task: &Task) -> Vec<(PathBuf, PathBuf, String)> {
+        let Task::Generate(g, _) = task else {
             return vec![];
         };
         let Some(base) = self
@@ -94,6 +121,7 @@ impl Studio {
         };
         g.loras
             .iter()
+            .filter(|l| l.weight != 0.)
             .filter_map(|l| {
                 let model = self
                     .models
@@ -113,7 +141,7 @@ impl Studio {
             .collect()
     }
 
-    fn retry_job(&mut self, id: u64, approve: bool) {
+    fn retry_job(&mut self, id: u64, retry: Retry, approve: bool) {
         self.retry_review = None;
         let Some(job) = self.s.jobs.iter().find(|j| {
             j.id == id
@@ -124,20 +152,24 @@ impl Studio {
         }) else {
             return;
         };
-        if let Task::Generate(g, _) = &job.task
-            && !g.loras.is_empty()
+        let Some(task) = retry.task(job) else { return };
+        if let Task::Generate(g, _) = &task
+            && g.loras.iter().any(|l| l.weight != 0.)
             && !self.cache_ready
         {
             self.error("Wait for the library to load before retrying a LoRA job.");
             return;
         }
-        let mismatch = self.retry_mismatches(job);
+        let mismatch = self.retry_mismatches(&task);
         if !mismatch.is_empty() && !approve {
-            self.retry_review = Some(id);
+            self.retry_review = Some((id, retry));
             return;
         }
-        let task = job.task.clone();
-        let (group, dir) = (job.variation_group, job.model_directory.clone());
+        let (group, dir, target) = (
+            job.variation_group,
+            job.model_directory.clone(),
+            job.detail_target,
+        );
         let len = self.s.jobs.len();
         for (adapter, base, _) in mismatch {
             self.lora_trials.insert(adapter, base);
@@ -145,6 +177,7 @@ impl Studio {
         self.enqueue(task);
         if let Some(new) = self.s.jobs.get_mut(len) {
             new.variation_group = group;
+            new.detail_target = target;
             if dir.is_some() {
                 new.model_directory = dir;
             }
@@ -153,14 +186,20 @@ impl Studio {
     }
 
     fn retry_dialog(&mut self, ctx: &Context) {
-        let Some(id) = self.retry_review else {
+        let Some((id, retry)) = self.retry_review else {
             return;
         };
-        let Some(job) = self.s.jobs.iter().find(|j| j.id == id) else {
+        let Some(task) = self
+            .s
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .and_then(|j| retry.task(j))
+        else {
             self.retry_review = None;
             return;
         };
-        let pairs = self.retry_mismatches(job);
+        let pairs = self.retry_mismatches(&task);
         let mut approve = false;
         let dialog=Modal::new(Id::new("review-saved-pair")).frame(card().fill(PANEL)).show(ctx,|ui|{
             ui.set_width(350.);
@@ -177,7 +216,7 @@ impl Studio {
             });
         });
         if approve {
-            self.retry_job(id, true);
+            self.retry_job(id, retry, true);
         } else if dialog.should_close() {
             self.retry_review = None;
         }
@@ -189,6 +228,7 @@ impl Studio {
             ui.heading("Queue");
             hint(ui,"One job runs at a time to limit memory pressure. An interrupted job waits for your approval to retry.");
             if self.s.jobs.is_empty(){hint(ui,"No jobs yet. Create an image or add a model to begin.");}
+            let mut stop=false;
             let mut retry=None;let mut open=None;let mut review=None;let mut use_item=None;
             let current=self.current_checkpoint().cloned();
             let models=&self.models;
@@ -199,8 +239,19 @@ impl Studio {
                         ui.horizontal_wrapped(|ui|{
                             ui.label(RichText::new(format!("{:?}",j.status)).color(if j.status==Status::Failed{Color32::LIGHT_RED}else{col}));
                             title(ui,&j.task.title());
+                            if let Some(batch)=j.batch {hint(ui,format!("Batch · {} / {}",batch.number,batch.count));}
                             if j.millis>0{hint(ui,format!("{:.2} s",j.millis as f64/1e3));}
-                            if matches!(j.status,Status::Interrupted|Status::Cancelled|Status::Failed)&&ui.button("Retry").clicked(){retry=Some(j.id);}
+                            if let Some((slot, g)) = j.rejected_lora() {
+                                if ui.button(format!("Retry without LoRA #{}",slot+1))
+                                    .on_hover_text("Skip only this LoRA for a new render. Your Create settings stay unchanged.").clicked() {
+                                    retry=Some((j.id,Retry::WithoutRejected));
+                                }
+                                if g.loras.iter().filter(|l| l.weight != 0.).count()>1 && ui.button("Retry without LoRAs")
+                                    .on_hover_text("Keep the prompt, seed and model. Skip all LoRAs for this render only.").clicked() {
+                                    retry=Some((j.id,Retry::WithoutLoras));
+                                }
+                            }
+                            if matches!(j.status,Status::Interrupted|Status::Cancelled|Status::Failed)&&ui.button("Retry").on_hover_text("Repeat the original job unchanged.").clicked(){retry=Some((j.id, Retry::Exact));}
                             if j.status==Status::Waiting&&ui.button("Remove").clicked(){j.status=Status::Cancelled;
                                 if let Task::Generate(_,Some(parent))=j.task {review=Some(parent);}
                             }
@@ -215,12 +266,16 @@ impl Studio {
                                 if matches!(j.task,Task::Generate(..))&&ui.button("View image").clicked(){self.s.viewing=Some(j.id);self.show_source=false;self.s.page=Page::Create;}
                             }
                         });
-                        if !j.note.is_empty(){ui.label(&j.note);}
+                        if j.note.starts_with("Engine stopped (") && let Some(message)=j.lora_message(models) {
+                            ui.label(message);
+                        } else if !j.note.is_empty(){ui.label(&j.note);}
                         if let Some(active)=&self.active&&active.id==j.id{
                             if matches!(j.task,Task::Generate(..)){hint(ui,render_phase(active));}
                             let (a,b)=active.progress;
                             ui.horizontal_wrapped(|ui|{
-                                if ui.button("Cancel").clicked(){active.cancel.store(true,Ordering::Relaxed);}
+                                if matches!(j.task,Task::Generate(..)) {
+                                    if ui.button(if j.batch.is_some() {"Interrupt batch"} else {"Interrupt"}).clicked() {stop=true;}
+                                } else if ui.button("Cancel").clicked(){active.cancel.store(true,Ordering::Relaxed);}
                                 if b>0{
                                     ui.add(ProgressBar::new((a as f32/b as f32).min(1.)).desired_width(260.).show_percentage().fill(col));
                                     if active.copying_base {
@@ -242,8 +297,9 @@ impl Studio {
                     });
                 }
             });
+            if stop { self.interrupt_render(); }
             if let Some(parent)=review{self.check_samples(parent);}
-            if let Some(id)=retry{self.retry_job(id,false);}
+            if let Some((id,mode))=retry{self.retry_job(id,mode,false);}
             if let Some(m)=use_item{self.use_model(&m);}
             if let Some(p)=open{self.open(p);}
         });
@@ -267,8 +323,99 @@ impl Studio {
         if self.validate_render(&g).is_some()
             && self.save_regions(&mut g, &self.boxes.clone()).is_some()
         {
-            self.enqueue(Task::Generate(Box::new(g), self.s.parent));
+            let count = self.batch_count.clamp(1, 100);
+            if count == 1 {
+                self.enqueue(Task::Generate(Box::new(g), self.s.parent));
+                return;
+            }
+            // Save one immutable recipe per output. Even a large batch only
+            // uses the memory required by a single render at a time.
+            self.live.cancel();
+            let mut batch_id = None;
+            for number in 1..=count {
+                let task = Task::Generate(Box::new(g.clone()), self.s.parent);
+                let mut job = Job::new(task, &self.s.jobs);
+                job.batch = Some(Batch {
+                    id: *batch_id.get_or_insert(job.id),
+                    number,
+                    count,
+                });
+                self.s.jobs.push(job);
+                g.seed = g.seed.wrapping_add(1);
+            }
+            self.say(format!("Queued {count} images"));
+            self.save_state();
+            self.ctx.request_repaint();
         }
+    }
+
+    pub(crate) fn cancel_pending_batch(&mut self, id: u64) {
+        for job in &mut self.s.jobs {
+            if job.status == Status::Waiting && job.batch.is_some_and(|b| b.id == id) {
+                job.status = Status::Cancelled;
+                job.note = "Batch stopped. Retry this image separately.".into();
+            }
+        }
+    }
+
+    fn active_render(&self) -> Option<(&Active, Option<Batch>)> {
+        let active = self.active.as_ref()?;
+        let job = self.s.jobs.iter().rev().find(|j| j.id == active.id)?;
+        matches!(job.task, Task::Generate(..)).then_some((active, job.batch))
+    }
+
+    fn interrupt_render(&mut self) {
+        if let Some((active, batch)) = self.active_render() {
+            active.cancel.store(true, Ordering::Relaxed);
+            if let Some(batch) = batch {
+                self.cancel_pending_batch(batch.id);
+                self.save_state();
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn render_canvas(&mut self, ui: &mut Ui) -> bool {
+        let Some((active, batch)) = self.active_render() else {
+            return false;
+        };
+        let (step, total) = active.progress;
+        let mut interrupt = false;
+        ui.horizontal_wrapped(|ui| {
+            interrupt = ui.add_enabled(!active.cancel.load(Ordering::Relaxed),
+                Button::new(RichText::new(if batch.is_some() {"Interrupt batch"} else {"Interrupt"}).color(Color32::LIGHT_RED)))
+                .on_hover_text("Stop this render and the remaining images in its batch. Completed images stay in History.")
+                .clicked();
+            if let Some(batch)=batch {
+                ui.strong(format!("Image {} / {}",batch.number,batch.count));
+            }
+            if active.cancel.load(Ordering::Relaxed) {
+                ui.label("Stopping…");
+            } else if total > 0 && !active.saving {
+                ui.label(format!("Step {step} / {total}"));
+            } else {
+                ui.label(render_phase(active));
+            }
+            if let Some(eta)=active.remaining {
+                ui.weak(format!("~{} s left",eta.as_secs().max(1))).on_hover_text("Estimated time for this pass");
+            }
+        });
+        if interrupt {
+            self.interrupt_render();
+        }
+        if total > 0 {
+            ui.add(
+                ProgressBar::new(step as f32 / total as f32)
+                    .desired_width(ui.available_width())
+                    .desired_height(4.),
+            );
+        }
+        if let Some(texture) = &self.step_texture {
+            picture(ui, texture, ui.available_size())
+                .on_hover_text("Early draft. Color and detail can change through the final step.");
+            return true;
+        }
+        false
     }
     fn validate_render(&mut self, g: &Generation) -> Option<()> {
         if self.s.workers.renderer.as_os_str().is_empty() && !self.installing(false) {
@@ -327,7 +474,7 @@ impl Studio {
                 ));
                 return None;
             }
-            for l in &g.loras {
+            for l in g.loras.iter().filter(|l| l.weight != 0.) {
                 if self
                     .models
                     .iter()
@@ -348,8 +495,8 @@ impl Studio {
     }
     fn save_regions(&mut self, g: &mut Generation, regions: &[[f32; 4]]) -> Option<()> {
         if g.init.is_some() && !regions.is_empty() {
-            if g.effects.detail || g.effects.regional {
-                self.error("Clear manual masks before using auto detail or regional prompts.");
+            if g.effects.regional {
+                self.error("Clear manual masks before using regional prompts.");
                 return None;
             }
             let file = self.root.join(format!(
@@ -381,17 +528,15 @@ impl Studio {
             let exe = self.s.workers.renderer.clone();
             self.say("Finding regions on this device…");
             self.spawn(move || {
-                let mut d = generation::detector(&exe, &det, &src, 0.3)?;
-                run(
-                    &mut d.command,
-                    &AtomicBool::new(false),
-                    |_| None,
-                    &mut |_, _| {},
-                )?;
-                Ok(Msg::Detected(src, d.finish()?))
+                let boxes =
+                    generation::detect_targets(&exe, &det, &src, 0.3, "", &AtomicBool::new(false))?
+                        .into_iter()
+                        .map(|target| target.bounds)
+                        .collect();
+                Ok(Msg::Detected(src, boxes))
             });
         } else {
-            self.error("Choose a source image and a face or hand detector from Setup.");
+            self.error("Choose a source image and a detector from Setup.");
         }
     }
     pub fn create(&mut self, ctx: &Context) {
@@ -436,6 +581,11 @@ impl Studio {
                     ui.horizontal(|ui| {
                         self.readiness(ui);
                         section(ui, "Base model");
+                        if let Some(base) = self.current_checkpoint() {
+                            ui.small(&base.family).on_hover_text(
+                                "Match this model family to the LoRAs you want to use.",
+                            );
+                        }
                     });
                     self.base_picker(ui);
                     let positive_id = ui.make_persistent_id("positive");
@@ -473,6 +623,8 @@ impl Studio {
                         ui.scroll_to_cursor(Some(Align::TOP));
                     }
                     let mut remove = None;
+                    let mut uninstall = None;
+                    let mut switch_base = None;
                     for (i, l) in g.loras.iter_mut().enumerate() {
                         ui.push_id(i, |ui| {
                         let m = self
@@ -480,13 +632,17 @@ impl Studio {
                             .iter()
                             .find(|m| m.path.as_ref() == Some(&l.path));
                         ui.horizontal(|ui| {
-                            if Icon::Close.button(ui, "Remove LoRA").clicked() {
+                            if Icon::Close.button(ui, "Remove from stack · keep file").clicked() {
                                 remove = Some(i);
                             }
-                            ui.label(short(
-                                &m.map_or_else(|| filename(&l.path), |m| m.name.clone()),
-                                22,
-                            ));
+                            let name = m.map_or_else(|| filename(&l.path), |m| m.name.clone());
+                            ui.label(short(&name, 22)).on_hover_text(format!("{name}\n{}",l.path.display()));
+                            if let Some(adapter)=m && Icon::Trash.button(ui, "Uninstall LoRA").clicked() {
+                                uninstall = Some(adapter.clone());
+                            }
+                            if l.weight == 0. {
+                                ui.small("Off").on_hover_text("Change the strength to use this LoRA again.");
+                            }
                         });
                         if let Some(adapter) = m
                             && let Some(base) = self.models.iter().find(|model| model.path.as_ref() == Some(&g.model)) {
@@ -500,7 +656,11 @@ impl Studio {
                                     ui.small("Compatibility unknown").on_hover_text(format!("{pair}. The file does not identify a supported model type."));
                                 }
                                 models::Fit::Mismatch => {
-                                    ui.colored_label(Color32::from_rgb(255,196,107), pair);
+                                    ui.colored_label(Color32::from_rgb(255,196,107), pair)
+                                        .on_hover_text("Different model families can use completely different layers. A mismatch may stop the render.");
+                                    if let Some(selected) = models::alternative_base(ui,adapter,&self.models) {
+                                        switch_base = Some(selected);
+                                    }
                                     let allowed = self.lora_trials.get(&l.path) == Some(&g.model);
                                     if !allowed { hint(ui, "May fail to load or have no effect."); }
                                     if ui.small_button(if allowed { "Undo trial" } else { "Try anyway" })
@@ -527,6 +687,12 @@ impl Studio {
                     }
                     if let Some(i) = remove {
                         self.lora_trials.remove(&g.loras.remove(i).path);
+                    }
+                    if let Some(index) = switch_base {
+                        crate::presets::choose_checkpoint(g, &self.models[index], &self.models);
+                    }
+                    if let Some(adapter) = uninstall {
+                        self.request_model_removal(&adapter);
                     }
                     self.lora_picker(ui);
                     self.character_picker(ui);
@@ -600,21 +766,7 @@ impl Studio {
                     }
                     if let Some(a) = &self.active {
                         let (x, y) = a.progress;
-                        if self
-                            .s
-                            .jobs
-                            .iter()
-                            .any(|j| j.id == a.id && matches!(j.task, Task::Generate(..)))
-                        {
-                            hint(ui, render_phase(a));
-                            if let Some(eta) = a.remaining {
-                                ui.small(format!("~{} s left in this pass", eta.as_secs().max(1)));
-                            }
-                            if ui.small_button("Cancel image").clicked() {
-                                a.cancel.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        if y > 0 {
+                        if y > 0 && self.active_render().is_none() {
                             ui.add(ProgressBar::new(x as f32 / y as f32).show_percentage());
                         }
                         if ui.link("Working    /    Open queue").clicked() {
@@ -624,7 +776,13 @@ impl Studio {
                 });
                 if !needs_setup {
                     let refine = self.s.gen_settings.init.is_some();
-                    if primary(ui, if refine { "Refine image" } else { "Generate" }, col)
+                    let label = match (refine, self.batch_count) {
+                        (true, 1) => "Refine image".to_owned(),
+                        (false, 1) => "Generate".to_owned(),
+                        (true, n) => format!("Refine · {n} images"),
+                        (false, n) => format!("Generate · {n} images"),
+                    };
+                    if primary(ui, &label, col)
                         .on_hover_text(
                             "Ctrl+Enter · Add this image to Queue. You can keep working while it renders.",
                         )
@@ -680,16 +838,38 @@ impl Studio {
                         }
                     }
                 });
+                ui.scope(|ui| {
+                    // Reserve the label width even on compact, resizable panels.
+                    ui.spacing_mut().slider_width=(ui.available_width()-148.).clamp(64., 135.);
+                    ui.add(Slider::new(&mut g.steps, 1..=250).logarithmic(true).text("Steps"))
+                        .on_hover_text("Sampling steps per image. Fewer steps are faster. Click the number to type an exact value.");
+                    ui.add(Slider::new(&mut self.batch_count, 1..=100).logarithmic(true).text("Batch count"))
+                        .on_hover_text("Render one image at a time. Start with your seed, then add one for each image. Restarts at 1 when BNO opens.");
+                });
+                let mut previews = !self.s.hide_step_previews;
+                if ui.checkbox(&mut previews, "Step previews")
+                    .on_hover_text("Show the current image as it renders. Applies to the next image. Drafts stay out of History.")
+                    .changed() { self.s.hide_step_previews = !previews; }
+                let detector_download = adetailer::show(
+                    ui,
+                    g,
+                    family,
+                    adetailer::Sources {
+                        models: &self.models,
+                        detector: self.s.detector.as_deref(),
+                        jobs: &self.s.jobs,
+                    },
+                    &mut self.s.detector_folders,
+                    &mut pick,
+                );
                 if ui
                     .toggle_value(&mut self.s.advanced_sampling, "Advanced sampling")
-                    .on_hover_text("Steps, guidance, sampler and scheduler")
+                    .on_hover_text("Guidance, sampler and scheduler")
                     .changed()
                 {
                     self.ctx.request_repaint();
                 }
                 if self.s.advanced_sampling {
-                    ui.add(Slider::new(&mut g.steps, 1..=100).text("Steps"))
-                        .on_hover_text("More steps take longer and may improve detail.");
                     ui.add(Slider::new(&mut g.cfg, 0.0..=20.).text("CFG").step_by(0.1));
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("SDXL").clicked() {
@@ -722,6 +902,7 @@ impl Studio {
                 if before.is_some() && g.init.is_none() {
                     self.boxes.clear();
                     g.mask = None;
+                    g.effects.skip_img2img = false;
                     self.show_source = false;
                 }
                 let mut detect = false;
@@ -753,14 +934,7 @@ impl Studio {
                         }
                     }
                 }
-                let acquire = effects::tools(
-                    ui,
-                    g,
-                    family,
-                    self.s.detector.as_deref(),
-                    &self.s.jobs,
-                    &mut pick,
-                );
+                let acquire = effects::tools(ui, g, family, &self.s.jobs, &mut pick);
                 rule(ui);
                 section(ui, "Performance");
                 memory.generation(ui, g);
@@ -799,6 +973,10 @@ impl Studio {
                             }
                         }
                     });
+                self.refresh_detectors();
+                if let Some((name, index, slot)) = detector_download {
+                    self.enqueue_detail(name, index, slot);
+                }
                 if let Some(name) = acquire {
                     self.enqueue(Task::Weight(name));
                 }
@@ -813,7 +991,7 @@ impl Studio {
         CentralPanel::default()
             .frame(Frame::new().inner_margin(14))
             .show(ctx, |ui| {
-                if self.live_canvas(ui) {
+                if self.render_canvas(ui) || self.live_canvas(ui) {
                     return;
                 }
                 if !self.show_source
@@ -1021,7 +1199,9 @@ impl Studio {
                                 PANEL
                             },
                         );
-                        let label = if let Some(group) = j.variation_group {
+                        let label = if let Some(b) = j.batch {
+                            format!("Batch · {} / {}", b.number, b.count)
+                        } else if let Some(group) = j.variation_group {
                             let first = ids
                                 .iter()
                                 .position(|&i| self.s.jobs[i].id == group)
@@ -1153,15 +1333,13 @@ impl Studio {
                 row(ui, "Upscale", &g.effects.upscaler);
             }
             if g.effects.detail {
-                row(
-                    ui,
-                    "Auto detail",
-                    &g.effects
-                        .detector
-                        .as_deref()
-                        .map(filename)
-                        .unwrap_or_default(),
-                );
+                for (i, pass) in g.effects.passes.iter().enumerate() {
+                    if pass.enabled
+                        && let Some(path) = pass.detector.as_deref()
+                    {
+                        row(ui, &format!("ADetailer · {}", i + 1), &filename(path));
+                    }
+                }
             }
             row(ui, "Seed", &g.seed.to_string());
             if let Some(c) = &g.character
@@ -1370,8 +1548,19 @@ mod tests {
         click: Option<Pos2>,
         mut draw: impl FnMut(&mut Ui),
     ) -> HashMap<String, Pos2> {
+        screen(ctx, vec2(300., 480.), click, |ctx| {
+            CentralPanel::default().show(ctx, |ui| draw(ui));
+        })
+    }
+
+    fn screen(
+        ctx: &Context,
+        size: Vec2,
+        click: Option<Pos2>,
+        draw: impl FnMut(&Context),
+    ) -> HashMap<String, Pos2> {
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 480.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             ..Default::default()
         };
         if let Some(pos) = click {
@@ -1385,16 +1574,372 @@ mod tests {
                 });
             }
         }
-        let out = ctx.run(input, |ctx| {
-            CentralPanel::default().show(ctx, |ui| draw(ui));
-        });
+        let out = ctx.run(input, draw);
         out.shapes
             .into_iter()
             .filter_map(|shape| match shape.shape {
-                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
+                // Wrapped links share a text origin. Click the ink, excluding indentation.
+                Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.pos + t.galley.mesh_bounds.center().to_vec2(),
+                )),
                 _ => None,
             })
             .collect::<HashMap<_, _>>()
+    }
+
+    #[test]
+    fn switch_from_anima_to_xl_and_open_detailer_and_uninstall() -> anyhow::Result<()> {
+        use bop_not_slop::catalog::{Kind, Model};
+        let tmp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut app = Studio::new(&ctx, tmp.path().into(), Instant::now())?;
+        for (kind, name, family) in [
+            (Kind::Checkpoint, "Rain AM", "Anima"),
+            (Kind::Checkpoint, "Rain XL", "Illustrious"),
+            (Kind::Lora, "Watercolor", "SDXL 1.0"),
+        ] {
+            let mut m = Model::default();
+            m.kind = kind;
+            m.name = name.into();
+            m.family = family.into();
+            m.path = Some(tmp.path().join(format!("{name}.safetensors")));
+            app.models.push(m);
+        }
+        app.use_model(&app.models[0].clone());
+        app.use_model(&app.models[2].clone());
+        let stack = app.s.gen_settings.loras.clone();
+        let draw =
+            |app: &mut Studio, click| screen(&ctx, vec2(1360., 850.), click, |ctx| app.create(ctx));
+        let click = |app: &mut Studio, label: &str| {
+            draw(app, None);
+            let items = draw(app, None);
+            let pos = items
+                .iter()
+                .find(|(k, _)| k.starts_with(label))
+                .unwrap_or_else(|| panic!("Missing {label}: {:?}", items.keys()))
+                .1;
+            draw(app, Some(*pos));
+        };
+        click(&mut app, "Switch base");
+        click(&mut app, "Rain XL");
+        assert_eq!(app.current_checkpoint().unwrap().name, "Rain XL");
+        assert_eq!(app.s.gen_settings.loras, stack);
+        assert!(app.lora_trials.is_empty());
+        click(&mut app, "ADetailer");
+        click(&mut app, "Enable ADetailer");
+        assert!(app.s.gen_settings.effects.detail);
+        click(&mut app, "Get Face");
+        assert!(matches!(&app.s.jobs[0].task,Task::Weight(name) if name.starts_with("Face")));
+        assert_eq!(
+            app.s.jobs[0].detail_target,
+            Some((0, generation::DetailSlot::Detector))
+        );
+        app.s.jobs[0].status = Status::Failed;
+        app.retry_job(app.s.jobs[0].id, Retry::Exact, false);
+        assert_eq!(app.s.jobs[1].detail_target, app.s.jobs[0].detail_target);
+        app.s.jobs.clear();
+        app.s.setup_attempted = true;
+        app.s.trainer_v2_checked = true;
+        app.s.welcome_seen = true;
+        app.s.updates.automatic = false;
+        click(&mut app, "Uninstall");
+        let mut dialog = || screen(&ctx, vec2(1360., 850.), None, |ctx| app.draw(ctx));
+        dialog();
+        let labels = dialog();
+        assert!(
+            labels.contains_key("Uninstall model?"),
+            "{:?}",
+            labels.keys()
+        );
+        assert_eq!(app.current_checkpoint().unwrap().name, "Rain XL");
+        Ok(())
+    }
+
+    #[test]
+    fn adetailer_tabs_route_files_and_keep_settings_separate() {
+        use generation::DetailSlot;
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut g = Generation {
+            init: Some("source.png".into()),
+            ..Default::default()
+        };
+        let draw = |g: &mut Generation, click| {
+            let mut pick = None;
+            let mut download = None;
+            let labels = screen(&ctx, vec2(211., 4200.), click, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    download = adetailer::show(
+                        ui,
+                        g,
+                        "SDXL",
+                        Default::default(),
+                        &mut Default::default(),
+                        &mut pick,
+                    );
+                });
+            });
+            (labels, pick, download)
+        };
+        let click = |g: &mut Generation, label: &str| {
+            draw(g, None);
+            let (labels, _, _) = draw(g, None);
+            let pos = labels
+                .get(label)
+                .or_else(|| {
+                    labels
+                        .iter()
+                        .find_map(|(k, p)| k.starts_with(label).then_some(p))
+                })
+                .unwrap_or_else(|| panic!("Missing {label} in {:?}", labels.keys()));
+            draw(g, Some(*pos))
+        };
+        click(&mut g, "ADetailer");
+        click(&mut g, "Enable ADetailer");
+        click(&mut g, "Skip img2img");
+        assert!(g.effects.skip_img2img);
+        assert!(!draw(&mut g, None).0.contains_key("High resolution"));
+        click(&mut g, "2");
+        click(&mut g, "Enable pass 2");
+        assert!(
+            matches!(click(&mut g, "Get Hand").2, Some((name, 1, DetailSlot::Detector)) if name.starts_with("Hand"))
+        );
+        g.effects
+            .select_detail_file(1, DetailSlot::Detector, "hand_yolov8n.safetensors".into());
+        for label in [
+            "Detection",
+            "High resolution",
+            "Mask preprocessing",
+            "Inpaint parameters",
+            "Separate resolution",
+            "Separate steps",
+            "Separate CFG scale",
+            "Separate sampler",
+            "Noise multiplier",
+            "Separate checkpoint",
+            "Separate VAE",
+            "Separate modules",
+            "Restore faces",
+            "ControlNet",
+            "All passes",
+            "Reuse seed",
+            "Save before ADetailer",
+            "Save mask previews",
+        ] {
+            click(&mut g, label);
+        }
+        assert_eq!(
+            g.effects.passes[0],
+            generation::DetailPass {
+                enabled: true,
+                ..Default::default()
+            }
+        );
+        let pass = &g.effects.passes[1];
+        assert!(pass.enabled && pass.hd && pass.use_size && pass.use_steps && pass.use_cfg);
+        assert!(
+            pass.use_sampler
+                && pass.use_noise
+                && pass.use_checkpoint
+                && pass.use_vae
+                && pass.use_modules
+        );
+        assert!(pass.restore_face && pass.restore_detector.is_none());
+        assert!(g.effects.same_seed && g.effects.save_before && g.effects.save_masks);
+        assert!(matches!(
+            click(&mut g, "Get Face").2,
+            Some((_, 1, DetailSlot::RestoreDetector))
+        ));
+        assert!(matches!(
+            click(&mut g, "CLIP G").1,
+            Some(Pick::DetailFile(1, DetailSlot::ClipG))
+        ));
+        assert!(matches!(
+            click(&mut g, "Output folder").1,
+            Some(Pick::DetailFile(1, DetailSlot::Directory))
+        ));
+        assert!(matches!(
+            click(&mut g, "Add detector folder").1,
+            Some(Pick::DetectorFolder)
+        ));
+        g.effects.passes[1].control = "Custom".into();
+        assert!(matches!(
+            click(&mut g, "Guide image").1,
+            Some(Pick::DetailFile(1, DetailSlot::Guide))
+        ));
+        g.effects
+            .select_detail_file(1, DetailSlot::Detector, "yolov8n-seg.onnx".into());
+        click(&mut g, "High resolution");
+        assert!(!g.effects.passes[1].hd);
+        let (labels, _, _) = draw(&mut g, None);
+        for label in [
+            "X offset",
+            "Merge masks",
+            "Same sampler",
+            "Same scheduler",
+            "None",
+        ] {
+            assert!(
+                labels.contains_key(label),
+                "{label} missing from {:?}",
+                labels.keys()
+            );
+        }
+    }
+
+    #[test]
+    fn create_batch_keeps_inputs_and_interrupts_only_that_batch() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx, tmp.path().into(), Instant::now())?;
+        app.s.workers.renderer = "sd-cli".into();
+        app.s.gen_settings = Generation {
+            model: "example.safetensors".into(),
+            prompt: "a watercolor landscape".into(),
+            seed: u32::MAX,
+            steps: 13,
+            ..Default::default()
+        };
+        app.batch_count = 3;
+        app.submit();
+        assert_eq!(app.s.jobs.len(), 3, "{}", app.note);
+        let id = app.s.jobs[0].id;
+        for (i, job) in app.s.jobs.iter().enumerate() {
+            let Task::Generate(g, _) = &job.task else {
+                panic!()
+            };
+            assert_eq!(
+                job.batch,
+                Some(Batch {
+                    id,
+                    number: i as u32 + 1,
+                    count: 3
+                })
+            );
+            assert_eq!(g.seed, [u32::MAX, 0, 1][i]);
+            assert_eq!(g.steps, 13);
+        }
+        assert_eq!(app.s.gen_settings.seed, u32::MAX);
+        app.batch_count = 1;
+        app.submit();
+        app.s.jobs[0].status = Status::Done;
+        app.s.jobs[1].status = Status::Running;
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        app.active = Some(Active {
+            id: app.s.jobs[1].id,
+            rx: std::sync::mpsc::channel().1,
+            cancel: cancel.clone(),
+            progress: (4, 13),
+            remaining: None,
+            saving: false,
+            copying_base: false,
+            start: Instant::now(),
+            previews: None,
+        });
+        let draw =
+            |app: &mut Studio, click| screen(&ctx, vec2(960., 640.), click, |ctx| app.create(ctx));
+        draw(&mut app, None);
+        let items = draw(&mut app, None);
+        for label in [
+            "Step 4 / 13",
+            "Steps",
+            "Batch count",
+            "Step previews",
+            "ADetailer",
+            "Interrupt batch",
+        ] {
+            assert!(
+                items.contains_key(label),
+                "missing {label}: {:?}",
+                items.keys()
+            );
+        }
+        draw(&mut app, Some(items["Interrupt batch"]));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(app.s.jobs[0].status, Status::Done);
+        assert_eq!(app.s.jobs[2].status, Status::Cancelled);
+        assert_eq!(app.s.jobs[3].status, Status::Waiting);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_can_retry_legacy_failure_without_one_or_all_loras() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = Studio::new(&ctx, tmp.path().into(), Instant::now())?;
+        let g = Generation {
+            model: "base.safetensors".into(),
+            prompt: "a blue teapot".into(),
+            seed: 239,
+            loras: vec![
+                generation::Lora {
+                    path: "ink.safetensors".into(),
+                    weight: 0.8,
+                },
+                generation::Lora {
+                    path: "paper.safetensors".into(),
+                    weight: 0.6,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut job = Job::new(Task::Generate(Box::new(g.clone()), Some(42)), &[]);
+        job.variation_group = Some(9);
+        job.status = Status::Failed;
+        job.note = "Engine stopped (exit code: 1). [E] generate failed: line 42, column 15: LoRA '/tmp/adapter-0.safetensors' has no matching model weights --- main.cpp:841".into();
+        app.s.jobs.push(job);
+        recover(&mut app.s.jobs);
+        app.cache_ready = true;
+        app.s.gen_settings = g.clone();
+        let draw =
+            |app: &mut Studio, click| screen(&ctx, vec2(940., 540.), click, |ctx| app.queue(ctx));
+        for (label, remove) in [
+            ("Retry without LoRA #1", 1),
+            ("Retry without LoRAs", 2),
+            ("Retry", 0),
+        ] {
+            draw(&mut app, None);
+            let screen = draw(&mut app, None);
+            assert!(
+                screen
+                    .keys()
+                    .any(|s| s.contains("ink") && s.contains("base"))
+            );
+            draw(&mut app, Some(screen[label]));
+            assert_eq!(app.s.jobs.len(), 2, "{label}");
+            let retry = app.s.jobs.pop().unwrap();
+            assert_eq!(retry.variation_group, Some(9));
+            assert_eq!(retry.status, Status::Waiting);
+            let Task::Generate(actual, Some(42)) = retry.task else {
+                panic!()
+            };
+            let mut expected = g.clone();
+            expected.loras.drain(..remove);
+            assert_eq!(*actual, expected);
+            assert_eq!(app.s.gen_settings, g);
+            assert_eq!(*app.s.jobs[0].rejected_lora().unwrap().1, g);
+        }
+        // Review the remaining pair if it still needs approval after restart.
+        for (path, family) in [
+            (&g.model, "Anima"),
+            (&g.loras[0].path, "SDXL"),
+            (&g.loras[1].path, "SDXL"),
+        ] {
+            let mut m = bop_not_slop::catalog::Model::default();
+            m.family = family.into();
+            m.path = Some(path.clone());
+            app.models.push(m);
+        }
+        let id = app.s.jobs[0].id;
+        app.retry_job(id, Retry::WithoutRejected, false);
+        assert_eq!(app.retry_review, Some((id, Retry::WithoutRejected)));
+        app.retry_job(id, Retry::WithoutRejected, true);
+        assert_eq!(app.lora_trials.len(), 1);
+        assert!(app.lora_trials.contains_key(&g.loras[1].path));
+        Ok(())
     }
 
     #[test]
@@ -1430,19 +1975,19 @@ mod tests {
         app.s.jobs.push(j);
         app.cache_ready = true;
         app.s.gen_settings.model = "different".into();
-        app.retry_job(id, false);
-        assert_eq!(app.retry_review, Some(id));
+        app.retry_job(id, Retry::Exact, false);
+        assert_eq!(app.retry_review, Some((id, Retry::Exact)));
         assert_eq!(app.s.jobs.len(), 1);
-        app.retry_job(id, true);
+        app.retry_job(id, Retry::Exact, true);
         assert_eq!(app.s.jobs.len(), 2);
         assert_eq!(app.s.gen_settings.model, Path::new("different"));
         assert_eq!(app.lora_trials[Path::new("ink")], Path::new("original"));
-        app.retry_job(id, false);
+        app.retry_job(id, Retry::Exact, false);
         assert_eq!(app.s.jobs.len(), 3);
         app.lora_trials.clear();
-        app.retry_job(id, false);
+        app.retry_job(id, Retry::Exact, false);
         assert_eq!(app.s.jobs.len(), 3);
-        assert_eq!(app.retry_review, Some(id));
+        assert_eq!(app.retry_review, Some((id, Retry::Exact)));
         Ok(())
     }
 

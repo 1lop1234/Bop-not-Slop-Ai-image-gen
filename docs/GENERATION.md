@@ -2,6 +2,14 @@
 
 The Rust desktop app prepares an isolated job directory, constructs an argument list, monitors sampling and verifies the resulting PNG. The optional native renderer is [stable-diffusion.cpp at 400a530](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1352-400a530), an MIT licensed C++ renderer built on GGML. Inference runs locally in a separate process. It requires no Python environment or server.
 
+## Sampling in Create
+
+**Steps** controls how many sampling steps each image gets. Drag the slider or click the number to enter 1 to 250. Fewer steps generally shorten sampling. To compare, keep the model, prompt, dimensions and seed fixed. Start with the settings recommended by the model author. Model loading, decoding and extra passes also take time.
+
+**Batch count** queues 1 to 100 images, one at a time. Each starts with the same settings and a different seed, beginning at the displayed seed and adding one per image. The count returns to one on restart. **Interrupt batch** stops the running image and cancels the remaining images in that batch. Completed images stay in History. If one render fails, BNO stops the rest of its batch. Retry an individual image in Queue.
+
+**Step previews** shows a small, approximate image during generation. The [pinned engine](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/include/stable-diffusion.h#L305-L363) projects the current denoised image at each step. Drafts can look very different from the final decode. Only the finished image goes to History. Disable the option before starting a job to avoid preview overhead or to use a custom engine without preview support. **Interrupt** stops a single render.
+
 ## Live Canvas and repeat renders
 
 Enable **Live Canvas** in Create to try prompt changes. After a 450 ms pause, BNO starts a temporary draft and discards outdated results. Drafts stay out of History. **Generate final** uses the full settings and stops previewing. Standard previews use up to eight steps at up to 448 pixels on the longer side. SDXS uses a single step at up to 512 pixels. Image edits, split models and unsupported combinations keep their normal manual controls.
@@ -29,9 +37,39 @@ Open a section in the right panel of **Create**, then switch on the desired oper
 * **ControlNet** accepts a compatible local SD 1.5 or SDXL SafeTensors network and a prepared control image. For example, supply an edge map for Canny or a pose map for OpenPose. The guide type selects the mode on SDXL Union networks. A specialized network uses its own mode. Match your network to the checkpoint and reselect it if you change families. ControlNet pauses Live Canvas and uses the CLI. For SD 1.5, **Get** offers the [converted Canny weights](https://huggingface.co/comfyanonymous/ControlNet-v1-1_fp16_safetensors/blob/ab830a51c5c573a5b85bfdbaa3ae0ab7e1baf5f7/control_v11p_sd15_canny_fp16.safetensors) after you choose Canny. Review [the original model terms](https://huggingface.co/lllyasviel/control_v11p_sd15_canny) and the conversion page. The original Diffusers tensor names are incompatible with this renderer.
 * **High resolution** enlarges a standard SD latent image and samples again before decoding. Adjust the scale, second pass steps and denoising strength separately. The engine receives explicit dimensions rounded up to a multiple of 64.
 * **Regional prompts** lets you draw up to four boxes and write a prompt for each. Clear a source mask first. Each box adds a masked pass after high resolution sampling and before automatic detail. Later boxes can repaint earlier ones where they overlap.
-* **Auto detail** runs one local face or hand detector after rendering, then refines the detected boxes with an inward feathered mask. Select a converted detector in Setup or choose a trusted local SafeTensors detector. The optional region prompt applies to all boxes. If none match, the render stays unchanged. Clear manual masks and rectangles before enabling automatic refinement.
+* **[ADetailer](#adetailer)** can automatically refine faces, hands, people and other detected areas. In Create, open the section below Step previews.
 * **Upscale** enlarges the image after any detail pass. Lanczos uses local resampling. ESRGAN requires a SafeTensors upscaler matching the selected 2× or 4× factor. The optional [RealESRGAN x4plus](https://huggingface.co/Comfy-Org/Real-ESRGAN/tree/5fd49b7b278836f48af63ecd314d0f98ab336105) download is about 67 MB. Review its terms, download, then select **Use RealESRGAN**. The model runs in a separate local upscaling pass.
 * **History → Compare with original** shows the image from before regional prompts, automatic detail or upscaling alongside the result. The original is saved next to the result as a separate PNG when one of these operations modifies the image. Opening a branch restores the local settings. Portable recipes exclude local asset paths.
+
+## ADetailer
+
+For a quick portrait, choose an SD 1.5 or SDXL checkpoint, open **Create → Sampling → ADetailer**, enable the first pass and choose **Face**. Download a detector from the panel if needed. Leave both prompts empty to use your main prompts and try one image. To refine an existing image without sampling the whole picture again, select it as the source and check **Skip img2img**. BNO fits it to the selected output size. No detections leave the input to that pass unchanged.
+
+### Detectors and passes
+
+Four tabs are shown initially. Use **+** for up to eight. Only enabled passes run. Each receives the previous result. For example, refine a person first, then use a second pass to improve faces. Every separate area adds rendering time. Limit the number of areas or merge them to reduce the number of edits.
+
+| Detector | What it finds |
+| --- | --- |
+| [Face, Portrait and Hand](https://huggingface.co/exe-ai-harness/adetailer-yolov8-safetensors) | YOLOv8 SafeTensors boxes. Portrait uses a larger face model. Use 640 px for speed or 1024 px for smaller targets. |
+| [Person](https://huggingface.co/mobilint/YOLOv8n-seg/tree/c0a57c1c4851048fe39a0b0d6523e58c3b435953) | COCO YOLOv8n segmentation at 640 px. Blank selects people. Enter class names or numbers separated by commas, such as `person, dog`, or `*` for all 80 classes. |
+
+Choose **Add detector folder** to list compatible YOLOv8 SafeTensors files. Manage folders and rescan under **All passes**. BNO checks up to 12 folders, four levels deep, and lists up to 128 detectors.
+
+The optional weights are labeled AGPL-3.0. Review their terms before downloading. Person uses the verified ONNX model and Microsoft ONNX Runtime 1.22.0 on Windows x64 or glibc Linux x64. Keep the runtime folder beside the model. On Windows the Microsoft Visual C++ x64 runtime may be required. BNO does not execute pickle files, Python extensions or model scripts.
+
+Use `[PROMPT]` in either field to include the corresponding original text. Use `[SEP]` between different prompts for consecutive areas. BNO repeats the last entry for additional areas. Put `[SKIP]` alone in a positive entry to leave that area alone. For example, sort from left to right and use `[PROMPT], silver glasses [SEP] [SKIP]` to refine the leftmost face only. Continue to add LoRAs using the stack.
+
+### Adjust a pass
+
+- **Detection** filters by confidence and area as a fraction of the canvas. Top K keeps the largest or most confident matches. Zero keeps all detected targets, up to 32. Choose the order for assigning prompts.
+- **Mask preprocessing** moves, grows, shrinks, merges or inverts regions. Positive X moves right and positive Y moves up. Invert after merging to edit the background. A manual mask also protects areas outside your selection. Blur softens the blend.
+- **Inpaint parameters** set denoising and the context padding around a crop. Turn off **Inpaint only masked** for full canvas context. Set a separate resolution or choose Off for the original size, Strict for roughly one megapixel or Free to preserve the pixel budget at the detected aspect ratio. Automatic sizes use multiples of 64 between 128 and 2048 on each side. The output stays at the canvas size.
+- Override steps, CFG, sampler, scheduler, initial noise, checkpoint, VAE or text encoders per pass. Keep the model family, LoRAs and control weights compatible. Dynamic denoising scales by the uncovered fraction raised to the selected power. Set it to zero for constant strength. **Restore faces** runs another gentle masked diffusion pass with a face detector.
+- **ControlNet** can inherit the main control or use its own model, guide, weight and start and end fractions. The guide follows the selected crop. With no guide, Canny builds an edge map and Tile or Repaint uses the crop. Supply a prepared guide for other modes.
+- Pass options let you reuse the seed for all areas, save the pre-detail image or save the combined mask for each pass in a selected directory. By default these optional files go beside the output. History keeps the original for comparison after edits.
+
+BNO implements the image controls from [Forge Neo ADetailer](https://github.com/Haoming02/ADetailer-Neo) with the pinned native renderer. The detector catalog, sampling algorithms and face restoration differ from Forge. Python integrations, arbitrary `.pt` models, MediaPipe, YOLO-World, Forge extension scripts and third-party ControlNet preprocessors are unavailable. An existing 0.3.1 pass keeps its detector and prompts and starts in merged, full canvas mode.
 
 ## Export an image
 
@@ -57,7 +95,8 @@ Drop a PNG onto Create. If BNO finds supported metadata, select **Restore PNG se
 2. Choose your own compatible checkpoint or review the [SDXS model card](https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF) and terms before downloading the optional 683 MB draft model. The card declares OpenRAIL++. Use SDXS with one step, CFG 1, automatic sampling and a 512 × 512 canvas. Its tiny architecture favors drafts. Use a matching standard SD checkpoint for typical artist LoRAs and image editing. When you switch away from SDXS with its default sampling settings, BNO switches to 24 steps and standard guidance.
 3. In Create, enter a prompt and generate. By default a completed PNG has no embedded prompt or private filesystem paths. Keep your project history for the settings.
 4. To adapt an image, select a source image and a mask matching either the source dimensions or the output canvas. White requests changes and black protects the original. Gray feathers the transition. For matching canvas dimensions, the adapter restores protected pixels after decoding so even VAE reconstruction cannot alter those areas. Changing the canvas size resizes the source.
-5. Optionally select a [preconverted ADetailer YOLOv8 detection model](https://huggingface.co/exe-ai-harness/adetailer-yolov8-safetensors), available for faces or hands. These optional files are labeled AGPL-3.0. The app runs a fixed local detector program on CPU and imports up to 32 editable boxes. No matches is a valid result. This implementation uses boxes, without segmentation or automatic cropping. Only use weights whose terms you accept.
+5. To select objects manually, choose a compatible detector and detect on the source image. The editor imports up to 32 editable rectangles. ADetailer can instead use automatic masks, including silhouettes with the Person detector.
+
 
 ### Compatibility
 
@@ -78,6 +117,16 @@ Select the base in **Create**. For a supported Anima SafeTensors file such as No
 BNO checks its models folder, the folder beside the base, and sibling `text_encoders` and `vae` folders. It reuses matching files after verifying their size and SHA-256. The [renderer guide](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/docs/models/anima.md) specifies Qwen 3 0.6B Base for text and the Qwen Image VAE for decoding. Both files together are 1.45 GB.
 
 You can choose your own files in **Create → Performance → Separate weights**. Use **LLM** for `qwen_3_06b_base.safetensors` and **VAE** for `qwen_image_vae.safetensors`. Your selections take priority. BNO attaches automatic choices only to the current render. GGUF and other model families retain their manual setup. For the first test, leave the LoRA stack empty. An SDXL LoRA may have no effect on Anima.
+
+### When the engine cannot match a LoRA
+
+Check the family by **Base model**. Similar names can hide different architectures. For example, Nova Anime XL uses SDXL weights and Nova Anime AM uses Anima. Choose **Switch base** beside a mismatched LoRA to see related local checkpoints. You can still choose **Try anyway**.
+
+Open **Queue** to see the LoRA name and its position in the original stack. **Retry without LoRA #1** skips the first LoRA for a new render. If several were active, **Retry without LoRAs** tests the base alone. **Retry** repeats the original job unchanged. These actions preserve your stack in Create. Set an individual strength to zero there to leave it out of subsequent renders.
+
+To compare with another app, use the same model and LoRA versions. Within that app, hold the seed and prompt fixed and change only the LoRA strength between zero and the desired value. [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/blob/5c522f21e1217778457498d3ffa8f7d6a532cdf4/extensions-builtin/sd_forge_lora/networks.py#L26-L123) can remap some Anima layers or log a mismatch and continue without the LoRA. Look for a log entry reporting how many keys it loaded. [BNO’s renderer](https://github.com/leejet/stable-diffusion.cpp/blob/400a53052b71177602590abfb33f8a39829d7d0a/src/dgl/models/lora.cpp#L112-L142) stops if a required LoRA has no matching targets.
+
+For split Anima SafeTensors checkpoints, BNO translates flat Kohya names for matching adaptive layer normalization weights into the renderer’s dotted names. This requires matching layer names and dimensions. The temporary copy keeps the tensor data unchanged and takes extra disk space during generation. This cannot convert SDXL weights to Anima.
 
 ### Performance choices
 

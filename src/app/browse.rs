@@ -10,7 +10,12 @@ pub(super) struct Browser {
 fn folder(p: &Pick) -> bool {
     matches!(
         p,
-        Pick::Storage | Pick::Folder | Pick::Dataset | Pick::WelcomeFolder
+        Pick::Storage
+            | Pick::Folder
+            | Pick::DetectorFolder
+            | Pick::Dataset
+            | Pick::WelcomeFolder
+            | Pick::DetailFile(_, DetailSlot::Directory)
     )
 }
 fn save_name(p: &Pick) -> Option<String> {

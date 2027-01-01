@@ -429,6 +429,7 @@ impl Studio {
             let warnings: Vec<_> = base
                 .loras
                 .iter()
+                .filter(|l| l.weight != 0.)
                 .filter_map(|l| {
                     self.models
                         .iter()

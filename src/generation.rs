@@ -3,12 +3,18 @@
 pub mod anima;
 mod character;
 pub use character::Character;
+mod detail;
+mod detail_masks;
 mod detection;
 mod effects;
+pub use detail::{DetailPass, DetailSlot};
+mod preview;
+pub(crate) use effects::render_with_previews;
+pub use preview::StepPreviews;
 mod installer;
 pub use effects::{CONTROL_TYPES, Effects, PromptRegion, UPSCALERS, render};
 pub mod persistent;
-pub use detection::{Detection, detector};
+pub use detection::{Detection, detect_targets, detector};
 
 use anyhow::{Context, Result, ensure};
 use image::{ImageFormat, ImageReader};
@@ -263,8 +269,15 @@ impl Generation {
         if let Some(character) = &self.character {
             character.validate(self)?;
         }
-        for text in [&self.prompt, &self.negative, &self.effects.detail_prompt]
+        for text in [&self.prompt, &self.negative]
             .into_iter()
+            .chain(
+                self.effects
+                    .passes
+                    .iter()
+                    .filter(|p| self.effects.detail && p.enabled)
+                    .flat_map(|p| [&p.prompt, &p.negative]),
+            )
             .chain(self.effects.regions.iter().map(|r| &r.prompt))
         {
             ensure!(
@@ -409,6 +422,10 @@ impl Generation {
         self.effects.add_args(&mut command, self)?;
         let mut prompt = self.prompt.clone();
         if self.loras.iter().any(|l| l.weight != 0.0) {
+            let anima = self
+                .split_model
+                .then(|| anima::base_header(&self.model))
+                .flatten();
             command.args(["--lora-model-dir", "."]);
             for (i, lora) in self
                 .loras
@@ -426,7 +443,13 @@ impl Generation {
                     .context("Missing LoRA extension")?;
                 let alias = format!("adapter-{i}.{ext}");
                 let dest = work.path().join(&alias);
-                if fs::hard_link(&source, &dest).is_err() {
+                let staged = if let Some(base) = &anima {
+                    anima::stage_lora(base, &source, &dest)
+                        .context("Could not prepare the Anima LoRA. Check available space.")?
+                } else {
+                    false
+                };
+                if !staged && fs::hard_link(&source, &dest).is_err() {
                     fs::copy(&source, &dest)
                         .context("Could not stage the LoRA. Check available space.")?;
                 }

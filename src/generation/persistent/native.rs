@@ -25,8 +25,34 @@ struct Progress {
     data: Const,
 }
 
+// Matches sd_progress_options_t and sd_sampling_progress_t in 400a530.
+#[repr(C)]
+struct PreviewOptions {
+    mode: *const c_char,
+    interval: i32,
+    denoised: bool,
+    noisy: bool,
+}
+#[repr(C)]
+struct ProgressOptions {
+    console: bool,
+    preview: PreviewOptions,
+}
+#[repr(C)]
+struct Frames {
+    count: i32,
+    frames: *const Const,
+}
+#[repr(C)]
+struct Sampling {
+    pass: i32,
+    seconds: f32,
+    denoised: Frames,
+    noisy: Frames,
+}
+
 // The engine borrows Progress only for this call. Never unwind into C.
-unsafe extern "C" fn progress(event: *const Progress, _: Handle) {
+unsafe extern "C" fn progress(event: *const Progress, data: Handle) {
     let Some(p) = (unsafe { event.as_ref() }) else {
         return;
     };
@@ -36,6 +62,34 @@ unsafe extern "C" fn progress(event: *const Progress, _: Handle) {
         && unsafe { CStr::from_ptr(p.stage) } == c"sampling"
     {
         let mut out = io::stdout().lock();
+        // SAFETY: only a sampling callback carries Sampling. The API lives
+        // at a stable address until after the context is destroyed. Copy the
+        // borrowed RGB bytes into the pipe before returning to the renderer.
+        if let Some(api) = unsafe { data.cast::<Api>().as_ref() }
+            && let Some(sample) = unsafe { p.data.cast::<Sampling>().as_ref() }
+            && sample.denoised.count == 1
+            && !sample.denoised.frames.is_null()
+        {
+            let t = unsafe { *sample.denoised.frames };
+            if !t.is_null()
+                && unsafe {
+                    (api.sd_tensor_type)(t) == 1
+                        && (api.sd_tensor_rank)(t) == 3
+                        && (api.sd_tensor_dim)(t, 0) == 3
+                }
+            {
+                let (w, h) = unsafe { ((api.sd_tensor_dim)(t, 1), (api.sd_tensor_dim)(t, 2)) };
+                let edge = i64::from(super::MAX_EDGE);
+                if (1..=edge).contains(&w) && (1..=edge).contains(&h) {
+                    let len = (w * h * 3) as usize;
+                    let ptr = unsafe { (api.sd_tensor_data)(t) }.cast::<u8>();
+                    if !ptr.is_null() && unsafe { (api.sd_tensor_byte_size)(t) } == len {
+                        let _ = writeln!(out, "preview {w} {h}");
+                        let _ = out.write_all(unsafe { std::slice::from_raw_parts(ptr, len) });
+                    }
+                }
+            }
+        }
         let _ = writeln!(out, "step {} {}", p.completed, p.total);
         let _ = out.flush();
     }
@@ -121,7 +175,7 @@ impl Drop for Image<'_> {
 }
 
 pub(super) struct Session {
-    api: Api,
+    api: Box<Api>,
     ctx: Handle,
 }
 impl Drop for Session {
@@ -154,13 +208,34 @@ impl Session {
         check(unsafe { (api.sd_ctx_create)(params.1, &mut ctx) })?;
         ensure!(!ctx.is_null(), "Missing native context");
         drop(params);
-        let session = Session { api, ctx };
-        check(unsafe { (session.api.sd_ctx_set_progress_callback)(ctx, progress, null, null) })?;
-        Ok(session)
+        Ok(Session {
+            api: Box::new(api),
+            ctx,
+        })
     }
 
-    pub(super) fn generate(&self, g: &Generation) -> Result<Vec<u8>> {
-        let a = &self.api;
+    pub(super) fn generate(&self, g: &Generation, previews: bool) -> Result<Vec<u8>> {
+        let a = self.api.as_ref();
+        let options = ProgressOptions {
+            console: false,
+            preview: PreviewOptions {
+                mode: c"proj".as_ptr(),
+                interval: 1,
+                denoised: true,
+                noisy: false,
+            },
+        };
+        // The pinned library copies the options and invokes the callback
+        // synchronously. Disable it on subsequent non-preview requests.
+        let (data, options) = if previews {
+            (
+                std::ptr::from_ref(a).cast_mut().cast(),
+                std::ptr::from_ref(&options).cast(),
+            )
+        } else {
+            (std::ptr::null_mut(), std::ptr::null())
+        };
+        check(unsafe { (a.sd_ctx_set_progress_callback)(self.ctx, progress, data, options) })?;
         let p = Options(a, unsafe { (a.sd_img_gen_opt_create)() });
         ensure!(!p.1.is_null(), "Missing generation options");
         p.string(c"prompt", &g.prompt)?;

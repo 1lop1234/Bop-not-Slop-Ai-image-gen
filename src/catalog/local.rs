@@ -84,7 +84,7 @@ fn labels(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn tensor_header(file: &mut File, bytes: u64) -> Result<Metadata> {
+pub fn tensor_header(file: &mut File, bytes: u64) -> Result<Metadata> {
     file.rewind()?;
     let mut len = [0; 8];
     file.read_exact(&mut len)?;

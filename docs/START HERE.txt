@@ -1,4 +1,4 @@
-BOP NOT SLOP    /    Version 0.3.1
+BOP NOT SLOP    /    Version 0.4.0
 
 Open BopNotSlop.exe. BNO prepares the image engine in the background.
 Watch progress or cancel in Queue. Choose another engine in Setup.
@@ -23,7 +23,14 @@ For a first image
    Select a favorite or compare two images with the slider.
 
 In Library, choose Use in Create on a base model or LoRA.
-Delete lets you keep the file or move it to the system trash.
+Uninstall lets you keep the file or move it to the system trash.
+
+Under Sampling in Create, set Steps and Batch count. Turn on Step previews
+to watch the render. Interrupt stops the current image and its batch.
+Expand ADetailer to refine faces, hands or people on SD and SDXL.
+Enable a pass, choose a detector and start with one image. Use More
+detectors for downloads. Blank fields keep your existing prompts.
+To edit a portrait directly, select a source and check Skip img2img.
 
 For a LoRA
 

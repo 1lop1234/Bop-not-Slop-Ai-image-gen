@@ -137,45 +137,66 @@ fn unpack(file: File, out: &mut File, cancel: &AtomicBool) -> Result<()> {
         anyhow::bail!("Missing ONNX Runtime")
     }
 }
-pub fn install(
-    root: &Path,
+pub(crate) const RUNTIME_BYTES: u64 = PACKAGE.1;
+
+pub(crate) fn install_runtime(
+    folder: &Path,
+    cancel: &AtomicBool,
+    report: impl FnMut(u64, u64),
+) -> Result<()> {
+    install_files(folder, &[(MS, PACKAGE)], cancel, report)
+}
+
+pub fn install(root: &Path, cancel: &AtomicBool, report: impl FnMut(u64, u64)) -> Result<PathBuf> {
+    let folder = dir(root);
+    install_files(
+        &folder,
+        &[(MS, PACKAGE), (HF, LABELS), (HF, MODEL)],
+        cancel,
+        report,
+    )?;
+    Ok(folder.join(MODEL.0))
+}
+
+fn install_files(
+    folder: &Path,
+    files: &[(&str, FileSpec)],
     cancel: &AtomicBool,
     mut report: impl FnMut(u64, u64),
-) -> Result<PathBuf> {
-    let folder = dir(root);
-    fs::create_dir_all(&folder)?;
+) -> Result<()> {
     ensure!(
         SUPPORTED,
-        "Local WD14 requires Windows x64 or Linux glibc x64."
+        "Local ONNX models require Windows x64 or Linux glibc x64."
     );
+    fs::create_dir_all(folder)?;
     let client = reqwest::blocking::Client::builder()
         .user_agent("BNO/0.2")
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(1800))
         .build()?;
-    let total = MODEL.1 + LABELS.1 + PACKAGE.1;
+    let total = files.iter().map(|(_, s)| s.1).sum();
     let mut done = 0;
-    for (host, s) in [(MS, PACKAGE), (HF, LABELS), (HF, MODEL)] {
+    for &(host, s) in files {
         let archive = s.0 == PACKAGE.0;
         let target = if archive { RUNTIME } else { s };
         let path = folder.join(target.0);
         if path.try_exists()? {
-            check(&folder, target, cancel)?;
+            check(folder, target, cancel)?;
         } else {
             ensure!(!cancel.load(Ordering::Relaxed), "Canceled");
             ensure!(
-                fs2::available_space(&folder)? > s.1 + RUNTIME.1,
-                "Not enough free space for captioning files"
+                fs2::available_space(folder)? > s.1 + RUNTIME.1,
+                "Not enough free space for local ONNX files"
             );
             let body = client
                 .get(format!("{host}/{}", s.0))
                 .send()
                 .and_then(|r| r.error_for_status())
                 .map_err(|e| e.without_url())?;
-            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+            let mut file = tempfile::NamedTempFile::new_in(folder)?;
             if archive {
-                let mut packed = tempfile::tempfile_in(&folder)?;
+                let mut packed = tempfile::tempfile_in(folder)?;
                 transfer(body, &mut packed, s, cancel, |n| report(done + n, total))?;
                 std::io::Seek::rewind(&mut packed)?;
                 unpack(packed, file.as_file_mut(), cancel)?;
@@ -188,7 +209,40 @@ pub fn install(
         done += s.1;
         report(done, total);
     }
-    Ok(folder.join(MODEL.0))
+    Ok(())
+}
+
+pub(crate) fn open_runtime(folder: &Path, cancel: &AtomicBool) -> Result<()> {
+    let lib = folder.join(RUNTIME.0);
+    ensure!(
+        folder.symlink_metadata()?.is_dir() && lib.symlink_metadata()?.is_file(),
+        "Select a regular ONNX Runtime installation"
+    );
+    let lib = lib.canonicalize()?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // Hold the verified file against writes or replacement until ORT has loaded it.
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let runtime = options.open(&lib)?;
+    transfer(&runtime, std::io::sink(), RUNTIME, cancel, |_| {})?;
+    #[cfg(windows)]
+    // Avoid resolving dependencies via the user-selected models folder, CWD or PATH.
+    // SAFETY: The exact pinned Microsoft DLL was verified above. Restrict its
+    // imports to System32 and keep it loaded until ort takes its own reference.
+    let _loaded = unsafe {
+        use libloading::os::windows as win;
+        win::Library::load_with_flags(&lib, win::LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }
+    .context("Check the Microsoft Visual C++ x64 runtime and try again")?;
+    let path = lib.to_str().context("Runtime path must be UTF-8")?;
+    // ort 2.0.0-rc.10 can panic when platform libraries are missing.
+    std::panic::catch_unwind(|| ort::init_from(path).commit())
+        .map_err(|_| anyhow::anyhow!("Could not load ONNX Runtime on this device"))??;
+    Ok(())
 }
 
 pub struct Tagger {
@@ -198,11 +252,10 @@ pub struct Tagger {
 impl Tagger {
     pub fn open(root: &Path, cancel: &AtomicBool) -> Result<Self> {
         let folder = dir(root);
-        for s in [RUNTIME, LABELS, MODEL] {
+        for s in [LABELS, MODEL] {
             check(&folder, s, cancel)?;
         }
-        let lib = std::path::absolute(folder.join(RUNTIME.0))?;
-        ort::init_from(lib.to_str().context("Runtime path must be UTF-8")?).commit()?;
+        open_runtime(&folder, cancel)?;
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 6));
         let session = Session::builder()?
@@ -297,6 +350,17 @@ mod tests {
                 .is_err()
             );
         }
+    }
+    #[test]
+    fn rejects_modified_runtime_before_loading() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        fs::write(d.path().join(RUNTIME.0), b"not the verified runtime")?;
+        let error = open_runtime(d.path(), &AtomicBool::new(false)).unwrap_err();
+        ensure!(
+            error.to_string().contains("integrity check"),
+            "Unexpected error {error}"
+        );
+        Ok(())
     }
     #[test]
     fn bgr_and_white_padding() -> Result<()> {

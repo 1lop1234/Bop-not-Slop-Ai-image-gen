@@ -1,6 +1,5 @@
 //! Final-render tools, with contextual guidance attached to controls.
 use super::*;
-use std::path::Path;
 
 fn section_toggle(
     ui: &mut Ui,
@@ -57,7 +56,6 @@ pub(super) fn tools(
     ui: &mut Ui,
     g: &mut Generation,
     family: &str,
-    detector: Option<&Path>,
     jobs: &[Job],
     pick: &mut Option<Pick>,
 ) -> Option<String> {
@@ -147,70 +145,6 @@ pub(super) fn tools(
             if e.regional {
                 regions(ui, e, g.width as f32 / g.height.max(1) as f32);
             }
-        },
-    );
-    section_toggle(
-        ui,
-        "Auto detail",
-        "Detect faces or hands on the finished render and refine only those regions. Get detectors in Setup.",
-        e.detail,
-        |ui| {
-            if ui
-                .add_enabled(
-                    detail_ok || e.detail,
-                    Checkbox::new(&mut e.detail, "Refine regions"),
-                )
-                .on_disabled_hover_text("Choose a standard SD or SDXL checkpoint first.")
-                .changed()
-                && e.detail
-                && e.detector.is_none()
-            {
-                e.detector = detector.map(Path::to_owned);
-            }
-            if !e.detail {
-                return;
-            }
-            ui.horizontal_wrapped(|ui| {
-                for kind in ["Face", "Hand"] {
-                    if let Some(path) = jobs.iter().rev().find_map(|job| {
-                        if job.status == Status::Done
-                            && matches!(&job.task,Task::Weight(name) if name.starts_with(kind))
-                        {
-                            job.output.as_ref()
-                        } else {
-                            None
-                        }
-                    }) && ui
-                        .selectable_label(e.detector.as_ref() == Some(path), kind)
-                        .clicked()
-                    {
-                        e.detector = Some(path.clone());
-                    }
-                }
-            });
-            if optional_file(ui, "Detector", &mut e.detector) {
-                *pick = Some(Pick::DetailModel);
-            }
-            ui.add(
-                Slider::new(&mut e.confidence, 0.05..=1.)
-                    .step_by(0.01)
-                    .text("Confidence"),
-            )
-            .on_hover_text("Raise to exclude uncertain detections.");
-            ui.add(
-                Slider::new(&mut e.detail_strength, 0.05..=1.)
-                    .step_by(0.01)
-                    .text("Strength"),
-            );
-            ui.add(
-                TextEdit::multiline(&mut e.detail_prompt)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(2)
-                    .hint_text("Region prompt"),
-            )
-            .on_hover_text(
-                "Leave empty to keep the original prompt. One prompt applies to all detections.",
-            );
         },
     );
     section_toggle(

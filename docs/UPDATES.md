@@ -22,12 +22,12 @@ BNO checks the [latest stable GitHub Release](https://github.com/1lop1234/Bop-no
 
 On first launch, BNO checks downloaded components against pinned sizes and SHA-256 hashes. If setup was interrupted, open **Queue → Retry**. Custom engine paths stay selected. The managed CPU trainer from 0.1.1 upgrades to v2 once on supported x64 systems. Keep any old directory that still contains selected components.
 
-## Version 0.3.1 files
+## Version 0.4.0 files
 
-- [Checksums](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/blob/downloads/v0.3.1/SHA256SUMS.txt)
-- [Platform notices and versioned downloads](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.1)
-- [Corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.3.1/trainer-source.tar.gz) and [worker licenses](trainer-licenses/README.md)
-- [Previous release](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/tag/v0.3.0)
+- [Checksums](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/blob/downloads/v0.4.0/SHA256SUMS.txt)
+- [Platform notices and versioned downloads](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.4.0)
+- [Corresponding trainer source](https://raw.githubusercontent.com/1lop1234/Bop-not-Slop-Ai-image-gen/downloads/v0.4.0/trainer-source.tar.gz) and [worker licenses](trainer-licenses/README.md)
+- [Previous release](https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/releases/tag/v0.3.1)
 
 ## Maintainer checklist
 

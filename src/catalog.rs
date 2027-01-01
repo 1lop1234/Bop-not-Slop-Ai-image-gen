@@ -9,7 +9,8 @@ mod network;
 mod tensor;
 mod transfer;
 
-pub(crate) use local::{is_anima, modified_ms, tensor_header};
+pub use local::tensor_header;
+pub(crate) use local::{is_anima, modified_ms};
 pub use local::{scan, scan_report};
 pub use network::{
     Refinements, monthly, popular, popular_versions, preview, search, search_url, valid_model_url,

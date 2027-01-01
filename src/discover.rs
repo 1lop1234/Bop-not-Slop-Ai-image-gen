@@ -915,11 +915,10 @@ impl Studio {
             }
             ui.add(Label::new(RichText::new(filename(path)).size(12.)).truncate())
                 .on_hover_text(path.display().to_string());
-            if self.s.page == Page::Library
-                && Icon::Trash
-                    .full(ui, "Delete model file")
-                    .on_hover_text("Review the file and confirm before deleting.")
-                    .clicked()
+            if Icon::Trash
+                .full(ui, "Uninstall model")
+                .on_hover_text("Review the file and confirm before deleting.")
+                .clicked()
             {
                 self.request_model_removal(m);
             }

@@ -3,11 +3,12 @@
 use super::{Generation, Starter, anima_weights};
 use crate::catalog;
 use anyhow::{Result, ensure};
+use safetensors::tensor::Metadata;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -21,17 +22,100 @@ pub struct Layout {
     external: [bool; 2], // Qwen 3, Qwen Image VAE
 }
 
+fn header(path: &Path) -> Option<(File, Metadata)> {
+    if !path.extension()?.eq_ignore_ascii_case("safetensors") {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let tensors = catalog::tensor_header(&mut file, bytes).ok()?;
+    Some((file, tensors))
+}
+
+pub(super) fn base_header(path: &Path) -> Option<Metadata> {
+    let (_, tensors) = header(path)?;
+    catalog::is_anima(&tensors).then_some(tensors)
+}
+
+// sd.cpp 400a530 splits adaln_modulation into two tokens in flat Kohya
+// keys. Only rewrite complete, shape-matched pairs for a real Anima block.
+// Never infer a different block number, transpose data or modify the source.
+pub(super) fn stage_lora(base: &Metadata, source: &Path, dest: &Path) -> Result<bool> {
+    let Some((input, adapter)) = header(source) else {
+        return Ok(false);
+    };
+    let mut rename = std::collections::HashMap::new();
+    for (name, weight) in base.tensors() {
+        let name = name
+            .strip_prefix("model.diffusion_model.")
+            .or_else(|| name.strip_prefix("diffusion_model."))
+            .unwrap_or(&name);
+        let Some(target) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        if !target.starts_with("blocks.") || !target.contains(".adaln_modulation_") {
+            continue;
+        }
+        let stem = format!("lora_unet_{}", target.replace('.', "_"));
+        let (Some(down), Some(up)) = (
+            adapter.info(&format!("{stem}.lora_down.weight")),
+            adapter.info(&format!("{stem}.lora_up.weight")),
+        ) else {
+            continue;
+        };
+        let ([rank, cols], [rows, rank_up]) = (down.shape.as_slice(), up.shape.as_slice()) else {
+            continue;
+        };
+        if rank != rank_up || *rank == 0 || weight.shape != [*rows, *cols] {
+            continue;
+        }
+        for suffix in ["lora_down.weight", "lora_up.weight", "alpha"] {
+            let to = format!("diffusion_model.{target}.{suffix}");
+            if adapter.info(&to).is_some() {
+                return Ok(false);
+            }
+            if rename.insert(format!("{stem}.{suffix}"), to).is_some() {
+                return Ok(false);
+            }
+        }
+    }
+    if rename.is_empty() {
+        return Ok(false);
+    }
+    // Leave unfamiliar variants (such as additional scale tensors)
+    // intact instead of splitting an adapter across two naming schemes.
+    let names = adapter.offset_keys();
+    if names.iter().any(|key| {
+        key.starts_with("lora_unet_blocks_")
+            && key.contains("_adaln_modulation_")
+            && !rename.contains_key(key)
+    }) {
+        return Ok(false);
+    }
+    let tensors = names
+        .into_iter()
+        .map(|key| {
+            let info = adapter.info(&key).expect("key from offset_keys").clone();
+            (rename.remove(&key).unwrap_or(key), info)
+        })
+        .collect();
+    let mapped = Metadata::new(adapter.metadata().clone(), tensors)?;
+    let mut json = serde_json::to_vec(&mapped)?;
+    json.resize(json.len().next_multiple_of(8), b' ');
+    let mut output = File::create_new(dest)?;
+    output.write_all(&(json.len() as u64).to_le_bytes())?;
+    output.write_all(&json)?;
+    let size = mapped.data_len() as u64;
+    ensure!(
+        io::copy(&mut input.take(size), &mut output)? == size,
+        "LoRA changed during preparation."
+    );
+    Ok(true)
+}
+
 impl Layout {
     pub fn inspect(path: &Path) -> Option<Self> {
-        if !path.extension()?.eq_ignore_ascii_case("safetensors") {
-            return None;
-        }
-        let mut file = File::open(path).ok()?;
-        let bytes = file.metadata().ok()?.len();
-        let header = catalog::tensor_header(&mut file, bytes).ok()?;
-        if !catalog::is_anima(&header) {
-            return None;
-        }
+        let header = base_header(path)?;
         let keys = header.tensors();
         let has = |prefixes: &[&str]| {
             keys.keys()
@@ -209,6 +293,68 @@ mod tests {
     use crate::generation::Lora;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn flat_anima_pairs_stage_privately_only_for_exact_targets() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = |name: &str| tmp.path().join(name);
+        let write = |name: &str, mut header: serde_json::Value, payload: &[u8]| -> Result<()> {
+            header["__metadata__"] = json!({"source": "test"});
+            let mut bytes = serde_json::to_vec(&header)?;
+            bytes.resize(bytes.len().next_multiple_of(8), b' ');
+            let mut data = (bytes.len() as u64).to_le_bytes().to_vec();
+            data.extend(bytes);
+            data.extend(payload);
+            fs::write(path(name), data)?;
+            Ok(())
+        };
+        let base = "base.safetensors";
+        let source = "ink.safetensors";
+        let dest = path("adapter-1.safetensors");
+        let flat = "lora_unet_blocks_0_adaln_modulation_cross_attn_1";
+        let dotted = "diffusion_model.blocks.0.adaln_modulation_cross_attn.1";
+        let mut model = json!({
+            "model.diffusion_model.llm_adapter.embed.weight": {"dtype":"F16","shape":[1],"data_offsets":[0,2]},
+            "model.diffusion_model.blocks.0.adaln_modulation_cross_attn.1.weight": {"dtype":"F16","shape":[3,2],"data_offsets":[2,14]}
+        });
+        let mut keys = json!({
+            (format!("{flat}.lora_down.weight")): {"dtype":"F16","shape":[1,2],"data_offsets":[0,4]},
+            (format!("{flat}.lora_up.weight")): {"dtype":"F16","shape":[3,1],"data_offsets":[4,10]},
+            (format!("{flat}.alpha")): {"dtype":"F16","shape":[],"data_offsets":[10,12]},
+            "unrelated": {"dtype":"F16","shape":[1],"data_offsets":[12,14]}
+        });
+        let payload: Vec<_> = (0..14).collect();
+        write(base, model.clone(), &payload)?;
+        write(source, keys.clone(), &payload)?;
+        let original = fs::read(path(source))?;
+        let target = base_header(&path(base)).unwrap();
+        assert!(stage_lora(&target, &path(source), &dest)?);
+        let (mut data, staged) = header(&dest).unwrap();
+        assert_eq!(staged.metadata().as_ref().unwrap()["source"], "test");
+        for suffix in ["lora_down.weight", "lora_up.weight", "alpha"] {
+            assert!(staged.info(&format!("{dotted}.{suffix}")).is_some());
+            assert!(staged.info(&format!("{flat}.{suffix}")).is_none());
+        }
+        assert!(staged.info("unrelated").is_some());
+        let mut actual = vec![];
+        data.read_to_end(&mut actual)?;
+        assert_eq!(actual, payload);
+        assert_eq!(fs::read(path(source))?, original);
+        assert!(!stage_lora(&target, &dest, &path("ignored"))?);
+        model[format!("model.{dotted}.weight")]["shape"] = json!([2, 3]);
+        write(base, model, &payload)?;
+        assert!(!stage_lora(
+            &base_header(&path(base)).unwrap(),
+            &path(source),
+            &path("ignored")
+        )?);
+        keys[format!("{dotted}.alpha")] =
+            keys.as_object_mut().unwrap().remove("unrelated").unwrap();
+        write(source, keys, &payload)?;
+        assert!(!stage_lora(&target, &path(source), &path("ignored"))?);
+        assert!(!path("ignored").exists());
+        Ok(())
+    }
 
     fn fixture(path: &Path, extra: &[&str]) -> Result<()> {
         let mut header = json!({});

@@ -13,9 +13,9 @@ use bop_not_slop::{
 use eframe::egui::{collapsing_header::CollapsingState, *};
 use std::path::Path;
 
-const RELEASE: &str = "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.1";
+const RELEASE: &str = "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.4.0";
 const TRAINER: &str =
-    "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.3.1/trainer-licenses";
+    "https://github.com/1lop1234/Bop-not-Slop-Ai-image-gen/tree/downloads/v0.4.0/trainer-licenses";
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Item {
@@ -27,6 +27,8 @@ enum Item {
     Starter,
     Face,
     Hand,
+    Portrait,
+    Person,
     Captions,
     Downloads,
     Updates,
@@ -41,7 +43,9 @@ const GROUPS: [(&str, &[Item]); 3] = [
     ("Engines", &[Generation, Training, Base, Hardware]),
     (
         "Models",
-        &[Folders, Starter, Face, Hand, Captions, Downloads],
+        &[
+            Folders, Starter, Face, Hand, Portrait, Person, Captions, Downloads,
+        ],
     ),
     (
         "Preferences",
@@ -86,6 +90,16 @@ impl Item {
                 Icon::Face,
                 "Face detection",
                 "Find faces in Create. The latest detector download becomes active.",
+            ),
+            Portrait => (
+                Icon::Face,
+                "Portrait detection",
+                "A larger face detector for Create. It takes more time per image.",
+            ),
+            Person => (
+                Icon::Image,
+                "Person segmentation",
+                "Follow the outline of each person. Includes Microsoft ONNX Runtime for local detection.",
             ),
             Hand => (
                 Icon::Hand,
@@ -145,6 +159,8 @@ impl Item {
             Starter => Some("SDXS"),
             Face => Some("Face"),
             Hand => Some("Hand"),
+            Portrait => Some("Portrait"),
+            Person => Some("Person"),
             _ => None,
         }
     }
@@ -514,7 +530,17 @@ impl Studio {
                     self.pick(Pick::Folder);
                 }
             }
-            Starter | Face | Hand => {
+            Starter | Face | Hand | Portrait | Person => {
+                if item == Person && !tagger::SUPPORTED {
+                    hint(ui, "Requires Windows x64 or Linux glibc x64");
+                }
+                if item == Person && tagger::SUPPORTED {
+                    link(
+                        ui,
+                        "ONNX Runtime · MIT",
+                        "https://github.com/microsoft/onnxruntime/releases/tag/v1.22.0",
+                    );
+                }
                 if let Some(w) = generation::starter_weights().into_iter().find(|w| {
                     item.weight()
                         .is_some_and(|prefix| w.name.starts_with(prefix))

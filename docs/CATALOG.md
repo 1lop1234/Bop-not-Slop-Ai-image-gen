@@ -17,7 +17,7 @@ In 0.3.0, Discover searches the selected platforms one second after you stop typ
 
 Choose **Use in Create** on an installed base model to select it, or on a LoRA to add it to the stack. The action is available on cards, rows and in details. You can review an unfamiliar pairing before generating.
 
-**Delete** opens a confirmation with the exact file path. **Remove from Library** clears the listing and its Create selection while keeping the file. Add the file or its folder again to restore the listing. **Move to Recycle Bin** on Windows or **Move to Trash** on Linux moves that file out of its folder. Other apps using that path will lose access. Saved images and past jobs stay in History. Restore the model to its original path if a saved recipe needs it again.
+**Uninstall** opens a confirmation with the exact file path. In Create, choose **Uninstall** under Base model or the trash icon beside a LoRA. The × beside a LoRA only removes it from the stack. **Remove listing only** clears the listing and its Create selection while keeping the file. Add the file or its folder again to restore the listing. **Move to Recycle Bin** on Windows or **Move to Trash** on Linux moves that file out of its folder. Other apps using that path will lose access. Saved images and past jobs stay in History. Restore the model to its original path if a saved recipe needs it again.
 
 Finish active work and queued jobs first. BNO refuses folders, symbolic links, and files whose size or modification time changed since indexing. A failed move keeps the library entry. Windows recycling requires a supported local fixed drive. Linux uses the desktop trash service through `/usr/bin/gio`.
 
