@@ -1,0 +1,2 @@
+65520f88b2455d048ec571bff44adbcf82416eda26cd068718fee1591ed76d93  BopNotSlop.exe
+9de6dd97510e10abd40b6b91cab09285c6ef92cfd0e5be7a94cee99fc9a806bb  BopNotSlop-Linux-x64
